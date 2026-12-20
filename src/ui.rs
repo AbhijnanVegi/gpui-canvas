@@ -21,80 +21,27 @@ pub fn render_empty_hint(theme: &CanvasTheme) -> impl IntoElement {
         .child(
             div()
                 .flex()
-                .flex_col()
                 .items_center()
-                .gap_3()
+                .gap_2p5()
                 .child(
                     div()
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .rounded(px(9.0))
+                        .bg(theme.surface_active)
                         .flex()
                         .items_center()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .w(px(34.0))
-                                .h(px(34.0))
-                                .rounded(px(9.0))
-                                .bg(theme.surface_active)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(Icon::Tool(Tool::Freehand), 18.0, theme.accent)),
-                        )
-                        .child(
-                            div()
-                                .text_2xl()
-                                .font_family("Excalifont")
-                                .text_color(theme.text)
-                                .opacity(0.88)
-                                .child("gpui-canvas"),
-                        ),
+                        .justify_center()
+                        .child(icon(Icon::Tool(Tool::Freehand), 18.0, theme.accent)),
                 )
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(theme.text_muted)
-                        .child("Pick a tool above or double-click anywhere to write"),
-                )
-                .child(
-                    div()
-                        .mt_1()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(hint_chip("R", "Rect", theme))
-                        .child(hint_chip("E", "Ellipse", theme))
-                        .child(hint_chip("A", "Arrow", theme))
-                        .child(hint_chip("F", "Slide", theme))
-                        .child(hint_chip("Space", "Pan", theme))
-                        .child(hint_chip("Ctrl+V", "Paste", theme)),
+                        .text_2xl()
+                        .font_family("Excalifont")
+                        .text_color(theme.text)
+                        .opacity(0.88)
+                        .child("gpui-canvas"),
                 ),
-        )
-}
-
-fn hint_chip(key: &'static str, label: &'static str, theme: &CanvasTheme) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(
-            div()
-                .px_1p5()
-                .py_0p5()
-                .rounded(px(5.0))
-                .bg(theme.surface_subtle)
-                .border_1()
-                .border_color(theme.panel_border)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_muted)
-                .child(key),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.text_muted)
-                .opacity(0.8)
-                .child(label),
         )
 }
 
