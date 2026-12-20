@@ -95,6 +95,15 @@ pub fn render_file_badge(
                     .bg(theme.selection),
             )
         })
+        .when(!dirty && app.auto_reload, |d| {
+            d.child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(gpui::rgb(0x2f9e44)),
+            )
+        })
 }
 
 pub fn render_menu_popover(
@@ -275,6 +284,20 @@ pub fn render_menu_popover(
             false,
             cx,
             |t, cx| t.toggle_grid(cx),
+        ))
+        .child(menu_action_row(
+            "menu-reload",
+            Icon::Redo,
+            if app.auto_reload {
+                "Live reload: On"
+            } else {
+                "Live reload: Off"
+            },
+            "",
+            theme,
+            false,
+            cx,
+            |t, cx| t.toggle_auto_reload(cx),
         ))
         .child(menu_action_row(
             "menu-svg",

@@ -14,9 +14,10 @@ use crate::hit_test::{
     hit_test_scene,
 };
 use crate::io::{
-    AppSettings, SavedDiagram, default_svg_path, diagrams_dir, export_elements_svg,
-    export_svg_to_file, list_saved_diagrams, load_scene, load_settings, new_diagram_path,
-    parse_clipboard_elements, save_scene, save_settings, serialize_clipboard_elements,
+    AppSettings, FileStamp, SavedDiagram, default_svg_path, diagrams_dir, export_elements_svg,
+    export_svg_to_file, file_stamp, list_saved_diagrams, load_scene, load_settings,
+    new_diagram_path, parse_clipboard_elements, save_scene, save_settings,
+    serialize_clipboard_elements,
 };
 use crate::render::{
     ActiveTextRender, CanvasTheme, RenderSnapshot, canvas_layer, selection_pad_world,
@@ -140,9 +141,12 @@ pub struct CanvasApp {
     pub recent_diagrams: Vec<SavedDiagram>,
     pub dark_mode: bool,
     pub show_grid: bool,
+    pub auto_reload: bool,
     pub presentation: Option<PresentationState>,
     camera_anim: Option<CameraAnim>,
     snap_guides: Vec<SnapGuide>,
+    last_disk_stamp: Option<FileStamp>,
+    warned_disk_stamp: Option<FileStamp>,
     pub toast: Option<Toast>,
     pub last_viewport_size: Vec2,
     last_mouse_screen: Vec2,
@@ -189,6 +193,23 @@ impl CanvasApp {
         };
 
         let settings = load_settings();
+        let last_disk_stamp = file_stamp(&file_path);
+
+        // Lightweight background watcher for AI/external file edits (handles atomic renames).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                let alive = this
+                    .update(cx, |app, cx| app.poll_disk_changes(cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         Self {
             focus_handle,
@@ -210,9 +231,12 @@ impl CanvasApp {
             recent_diagrams: Vec::new(),
             dark_mode: settings.dark_mode,
             show_grid: settings.show_grid,
+            auto_reload: settings.auto_reload,
             presentation: None,
             camera_anim: None,
             snap_guides: Vec::new(),
+            last_disk_stamp,
+            warned_disk_stamp: None,
             toast,
             last_viewport_size: Vec2::new(1280.0, 800.0),
             last_mouse_screen: Vec2::new(640.0, 400.0),
@@ -395,6 +419,8 @@ impl CanvasApp {
         }
         if self.dirty && save_scene(&self.scene, &self.file_path).is_ok() {
             self.dirty = false;
+            self.last_disk_stamp = file_stamp(&self.file_path);
+            self.warned_disk_stamp = None;
         }
     }
 
@@ -414,6 +440,8 @@ impl CanvasApp {
         self.hovered_handle = None;
         self.drag = None;
         self.dirty = false;
+        self.last_disk_stamp = None;
+        self.warned_disk_stamp = None;
         self.menu_open = false;
         self.tool = Tool::Select;
         self.show_toast(format!("New diagram {}", file_name(&self.file_path)), false);
@@ -438,6 +466,8 @@ impl CanvasApp {
                 self.drag = None;
                 self.text_edit = None;
                 self.dirty = false;
+                self.last_disk_stamp = file_stamp(&self.file_path);
+                self.warned_disk_stamp = None;
                 self.menu_open = false;
                 self.show_toast(format!("Opened {}", file_name(&self.file_path)), false);
             }
@@ -657,10 +687,106 @@ impl CanvasApp {
         cx.notify();
     }
 
+    pub fn toggle_auto_reload(&mut self, cx: &mut Context<Self>) {
+        self.auto_reload = !self.auto_reload;
+        self.persist_settings();
+        if self.auto_reload {
+            self.warned_disk_stamp = None;
+            self.poll_disk_changes(cx);
+        }
+        self.show_toast(
+            if self.auto_reload {
+                "Live reload on"
+            } else {
+                "Live reload off"
+            },
+            false,
+        );
+        cx.notify();
+    }
+
+    fn poll_disk_changes(&mut self, cx: &mut Context<Self>) {
+        // Refresh the library list automatically if the hamburger menu is open.
+        if self.menu_open {
+            self.refresh_recent_diagrams();
+            cx.notify();
+        }
+        if !self.auto_reload {
+            return;
+        }
+        let Some(stamp) = file_stamp(&self.file_path) else {
+            return;
+        };
+        if self.last_disk_stamp == Some(stamp) {
+            return;
+        }
+        // Avoid fighting mid-drag or mid-typing edits.
+        if self.drag.is_some() || self.text_edit.is_some() {
+            return;
+        }
+        if self.dirty {
+            if self.warned_disk_stamp != Some(stamp) {
+                self.warned_disk_stamp = Some(stamp);
+                self.show_toast(
+                    "Changed on disk — Ctrl+O to reload or Ctrl+S to overwrite",
+                    true,
+                );
+                cx.notify();
+            }
+            return;
+        }
+
+        // Attempt to parse; if the writer is mid-flush (invalid JSON), retry on next tick silently.
+        let Ok(loaded) = load_scene(&self.file_path) else {
+            return;
+        };
+
+        let is_first_appearance = self.last_disk_stamp.is_none();
+        self.last_disk_stamp = Some(stamp);
+        self.warned_disk_stamp = None;
+
+        if !is_first_appearance && loaded.elements == self.scene.elements {
+            return;
+        }
+
+        // Push previous elements to Undo so any unwanted external edit can be undone with Ctrl+Z!
+        self.history.record(self.scene.elements.clone());
+        let saved_vp = self.scene.viewport;
+        self.scene.elements = loaded.elements;
+        self.scene.next_id = loaded.next_id;
+        self.scene.repair_next_id();
+        self.scene.viewport = saved_vp;
+        self.selected_ids
+            .retain(|id| self.scene.find(*id).is_some());
+        self.hovered_id = None;
+        self.hovered_handle = None;
+
+        // Keep Presentation Mode synced live if slide frames were added, edited, or removed!
+        if let Some(pres) = &mut self.presentation {
+            let next_slides = self.scene.slides();
+            if next_slides.is_empty() {
+                let restore = pres.saved_viewport;
+                self.presentation = None;
+                self.animate_camera_to(restore, 220);
+            } else {
+                let idx = pres.index.min(next_slides.len() - 1);
+                let rect = next_slides[idx].1;
+                pres.slides = next_slides;
+                pres.index = idx;
+                let target = Viewport::fit_rect(rect, self.last_viewport_size, 48.0);
+                self.animate_camera_to(target, 220);
+            }
+        }
+
+        self.show_toast(format!("Reloaded {}", file_name(&self.file_path)), false);
+        cx.notify();
+    }
+
     fn persist_settings(&mut self) {
         if let Err(err) = save_settings(&AppSettings {
             dark_mode: self.dark_mode,
             show_grid: self.show_grid,
+            auto_reload: self.auto_reload,
         }) {
             self.show_toast(format!("Failed to save settings: {err}"), true);
         }
@@ -1212,11 +1338,9 @@ impl CanvasApp {
         match save_scene(&self.scene, &self.file_path) {
             Ok(()) => {
                 self.dirty = false;
-                if self.is_presenting() {
-            return;
-        }
-
-        if self.menu_open {
+                self.last_disk_stamp = file_stamp(&self.file_path);
+                self.warned_disk_stamp = None;
+                if self.menu_open {
                     self.refresh_recent_diagrams();
                 }
                 self.show_toast(format!("Saved {}", self.file_path.display()), false);
@@ -1244,6 +1368,8 @@ impl CanvasApp {
                 self.hovered_id = None;
                 self.hovered_handle = None;
                 self.dirty = false;
+                self.last_disk_stamp = file_stamp(&self.file_path);
+                self.warned_disk_stamp = None;
                 self.show_toast(format!("Loaded {}", self.file_path.display()), false);
             }
             Err(err) => {

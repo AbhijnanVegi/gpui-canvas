@@ -17,6 +17,7 @@ Generate clean, valid, visually balanced `.json` scene files and multi-slide pre
   /home/vegi/orca/projects/gpui-canvas/target/debug/gpui-canvas /path/to/diagram.json
   ```
   (Or `cargo run -- /path/to/diagram.json` inside `/home/vegi/orca/projects/gpui-canvas`.)
+- **Live hot-reload:** `gpui-canvas` automatically watches the open JSON file every 350ms and reloads external changes cleanly (preserving the user's pan/zoom, active presentation slide, and pushing the prior version to Undo). Write atomically (`tmp` + `rename`) when iterating on a diagram that is already open — no restart needed!
 - **Presentation mode:** Inside the app, press **`Ctrl+Shift+P`** (or click the Play button in the top-right pill). Navigate slides with `→` / `←` / `Space` / `1`–`9`, exit with `Esc`.
 
 ## Scene JSON Schema (`version: 1`)

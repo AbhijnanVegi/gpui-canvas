@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -46,15 +46,38 @@ pub fn diagrams_dir() -> PathBuf {
     base.join("gpui-canvas")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub modified: SystemTime,
+    pub len: u64,
+}
+
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(FileStamp {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub dark_mode: bool,
     #[serde(default = "default_show_grid")]
     pub show_grid: bool,
+    #[serde(default = "default_true")]
+    pub auto_reload: bool,
 }
 
 fn default_show_grid() -> bool {
+    true
+}
+
+fn default_true() -> bool {
     true
 }
 
@@ -63,6 +86,7 @@ impl Default for AppSettings {
         Self {
             dark_mode: false,
             show_grid: true,
+            auto_reload: true,
         }
     }
 }
@@ -647,9 +671,22 @@ mod tests {
         let s = AppSettings {
             dark_mode: true,
             show_grid: false,
+            auto_reload: true,
         };
         let encoded = serde_json::to_string(&s).expect("encode");
         let decoded: AppSettings = serde_json::from_str(&encoded).expect("decode");
         assert_eq!(decoded, s);
+    }
+
+    #[test]
+    fn file_stamp_detects_writes() {
+        let path = std::env::temp_dir().join(format!("gpui-canvas-stamp-{}.json", std::process::id()));
+        fs::write(&path, "{}").expect("write");
+        let s1 = file_stamp(&path).expect("stamp 1");
+        assert_eq!(s1.len, 2);
+        fs::write(&path, "{\"a\":1}").expect("rewrite");
+        let s2 = file_stamp(&path).expect("stamp 2");
+        let _ = fs::remove_file(&path);
+        assert_ne!(s1, s2);
     }
 }
