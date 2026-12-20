@@ -6,7 +6,10 @@ use gpui::{
 use crate::app::{CanvasApp, Toast, file_name};
 use crate::icons::{Icon, icon};
 use crate::render::{CanvasTheme, swatch_hsla};
-use crate::scene::{FontFamily, PALETTE, STROKE_WIDTHS, Tool, parse_hex_rgb};
+use crate::scene::{
+    AlignOp, FONT_SIZES, FillStyle, FontFamily, OPACITY_PRESETS, PALETTE, STROKE_WIDTHS,
+    StrokeStyle, Tool, parse_hex_rgb,
+};
 
 pub fn render_empty_hint(theme: &CanvasTheme) -> impl IntoElement {
     div()
@@ -303,6 +306,30 @@ pub fn render_menu_popover(
             |t, cx| t.start_presentation(cx),
         ))
         .child(menu_action_row(
+            "menu-copy-svg",
+            Icon::Copy,
+            "Copy as SVG",
+            "Ctrl+Shift+C",
+            theme,
+            false,
+            cx,
+            |t, cx| t.copy_as_svg(cx),
+        ))
+        .child(menu_action_row(
+            "menu-grid",
+            Icon::Grid,
+            if app.show_grid {
+                "Hide dot grid"
+            } else {
+                "Show dot grid"
+            },
+            "Ctrl+'",
+            theme,
+            false,
+            cx,
+            |t, cx| t.toggle_grid(cx),
+        ))
+        .child(menu_action_row(
             "menu-svg",
             Icon::ExportSvg,
             "Export SVG",
@@ -488,7 +515,7 @@ pub fn render_toolbar(
                             theme.text_muted
                         })
                         .opacity(0.75)
-                        .child(format!("{}", idx + 1)),
+                        .child(format!("{}", tool.badge())),
                 )
         }));
 
@@ -660,22 +687,32 @@ pub fn render_inspector(
     let active_rgb = parse_hex_rgb(&app.style.stroke_color);
     let active_width = app.style.stroke_width;
     let filled = app.style.filled;
+    let fill_style = app.style.fill_style;
+    let stroke_style = app.style.stroke_style;
     let rough = app.style.rough;
+    let rounded = app.style.rounded;
+    let opacity = app.style.opacity;
+    let show_corners = app.selected_has_corners();
     let show_arrow = app.tool == Tool::Arrow || app.selected_is_arrow();
     let show_font = app.tool == Tool::Text || app.selected_is_text();
     let active_font = app.style.font_family;
+    let active_font_size = app.active_text_font_size();
+    let arrow_start = app.active_arrow_start();
     let arrowhead = app.active_arrowhead();
     let has_selection = !app.selected_ids.is_empty();
+    let multi_selected = app.selected_ids.len() >= 2;
+    let has_group = app.has_grouped_selection();
+    let is_locked = app.selection_is_locked();
 
     floating_card(theme)
         .absolute()
-        .top(px(70.0))
+        .top(px(66.0))
         .left(px(16.0))
-        .w(px(208.0))
-        .p_3()
+        .w(px(214.0))
+        .p_2p5()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -724,7 +761,7 @@ pub fn render_inspector(
                     })),
             ),
         )
-        // Background fill
+        // Background fill style
         .child(
             inspector_section("Background", theme).child(
                 div()
@@ -744,16 +781,28 @@ pub fn render_inspector(
                         },
                     ))
                     .child(seg_icon_btn(
-                        "bg-fill",
+                        "bg-hachure",
                         Icon::BgFill,
-                        filled,
+                        filled && fill_style == FillStyle::Hachure,
                         theme,
                         cx,
-                        |t, cx| {
-                            if !t.style.filled {
-                                t.toggle_fill(cx);
-                            }
-                        },
+                        |t, cx| t.set_fill_style(FillStyle::Hachure, cx),
+                    ))
+                    .child(seg_icon_btn(
+                        "bg-cross",
+                        Icon::BgCross,
+                        filled && fill_style == FillStyle::CrossHatch,
+                        theme,
+                        cx,
+                        |t, cx| t.set_fill_style(FillStyle::CrossHatch, cx),
+                    ))
+                    .child(seg_icon_btn(
+                        "bg-solid",
+                        Icon::BgSolid,
+                        filled && fill_style == FillStyle::Solid,
+                        theme,
+                        cx,
+                        |t, cx| t.set_fill_style(FillStyle::Solid, cx),
                     )),
             ),
         )
@@ -781,6 +830,39 @@ pub fn render_inspector(
                             btns.push(seg_icon_btn(id, ic, selected, theme, cx, move |t, cx| {
                                 t.set_stroke_width(w, cx)
                             }));
+                        }
+                        btns
+                    }),
+            ),
+        )
+        // Stroke style (Solid / Dashed / Dotted)
+        .child(
+            inspector_section("Stroke style", theme).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .children({
+                        let mut btns = Vec::with_capacity(StrokeStyle::ALL.len());
+                        for (idx, st) in StrokeStyle::ALL.into_iter().enumerate() {
+                            let ic = match st {
+                                StrokeStyle::Solid => Icon::StrokeThin,
+                                StrokeStyle::Dashed => Icon::StrokeDash,
+                                StrokeStyle::Dotted => Icon::StrokeDot,
+                            };
+                            let id = match idx {
+                                0 => "ss-solid",
+                                1 => "ss-dash",
+                                _ => "ss-dot",
+                            };
+                            btns.push(seg_icon_btn(
+                                id,
+                                ic,
+                                stroke_style == st,
+                                theme,
+                                cx,
+                                move |t, cx| t.set_stroke_style(st, cx),
+                            ));
                         }
                         btns
                     }),
@@ -816,7 +898,57 @@ pub fn render_inspector(
                                 t.toggle_rough(cx);
                             }
                         },
-                    )),
+                    ))
+                    .when(show_corners, |d| {
+                        d.child(v_sep(theme))
+                            .child(seg_icon_btn(
+                                "edge-sharp",
+                                Icon::EdgeSharp,
+                                !rounded,
+                                theme,
+                                cx,
+                                |t, cx| t.set_rounded(false, cx),
+                            ))
+                            .child(seg_icon_btn(
+                                "edge-round",
+                                Icon::EdgeRound,
+                                rounded,
+                                theme,
+                                cx,
+                                |t, cx| t.set_rounded(true, cx),
+                            ))
+                    }),
+            ),
+        )
+        // Opacity presets
+        .child(
+            inspector_section("Opacity", theme).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children({
+                        let mut btns = Vec::with_capacity(OPACITY_PRESETS.len());
+                        for (idx, op) in OPACITY_PRESETS.into_iter().enumerate() {
+                            let active = (opacity - op).abs() < 0.08;
+                            let id = match idx {
+                                0 => "op-25",
+                                1 => "op-50",
+                                2 => "op-75",
+                                _ => "op-100",
+                            };
+                            let label = match idx {
+                                0 => "25",
+                                1 => "50",
+                                2 => "75",
+                                _ => "100",
+                            };
+                            btns.push(seg_text_btn(id, label, active, theme, cx, move |t, cx| {
+                                t.set_opacity(op, cx)
+                            }));
+                        }
+                        btns
+                    }),
             ),
         )
         // Font family (when text tool or text element selected)
@@ -875,15 +1007,47 @@ pub fn render_inspector(
                         }),
                 ),
             )
+            .child(
+                inspector_section("Font size", theme).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children({
+                            let mut btns = Vec::with_capacity(FONT_SIZES.len());
+                            for (idx, (sz, label)) in FONT_SIZES.into_iter().enumerate() {
+                                let active = (active_font_size - sz).abs() < 1.5;
+                                let id = match idx {
+                                    0 => "fs-s",
+                                    1 => "fs-m",
+                                    2 => "fs-l",
+                                    _ => "fs-xl",
+                                };
+                                btns.push(seg_text_btn(id, label, active, theme, cx, move |t, cx| {
+                                    t.set_text_font_size(sz, cx)
+                                }));
+                            }
+                            btns
+                        }),
+                ),
+            )
         })
         // Arrowhead style (only when arrow tool or arrow element selected)
         .when(show_arrow, |d| {
             d.child(
-                inspector_section("Arrowhead", theme).child(
+                inspector_section("Arrowheads", theme).child(
                     div()
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .child(seg_text_btn(
+                            "arrow-start",
+                            "Start",
+                            arrow_start,
+                            theme,
+                            cx,
+                            |t, cx| t.toggle_arrow_start(cx),
+                        ))
                         .child(seg_icon_btn(
                             "arrow-off",
                             Icon::LinePlain,
@@ -911,11 +1075,39 @@ pub fn render_inspector(
                 ),
             )
         })
-        // Layers & clipboard actions (only when ≥1 element selected)
+        // Layers, alignment, grouping & actions (only when ≥1 element selected)
         .when(has_selection, |d| {
             d.child(div().h(px(1.0)).w_full().bg(theme.panel_border))
+                .when(multi_selected, |d| {
+                    d.child(
+                        inspector_section("Align", theme).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(seg_text_btn("al-l", "L", false, theme, cx, |t, cx| {
+                                    t.align_selected(AlignOp::Left, cx)
+                                }))
+                                .child(seg_text_btn("al-cx", "C", false, theme, cx, |t, cx| {
+                                    t.align_selected(AlignOp::CenterX, cx)
+                                }))
+                                .child(seg_text_btn("al-r", "R", false, theme, cx, |t, cx| {
+                                    t.align_selected(AlignOp::Right, cx)
+                                }))
+                                .child(seg_text_btn("al-t", "T", false, theme, cx, |t, cx| {
+                                    t.align_selected(AlignOp::Top, cx)
+                                }))
+                                .child(seg_text_btn("al-cy", "M", false, theme, cx, |t, cx| {
+                                    t.align_selected(AlignOp::CenterY, cx)
+                                }))
+                                .child(seg_text_btn("al-b", "B", false, theme, cx, |t, cx| {
+                                    t.align_selected(AlignOp::Bottom, cx)
+                                })),
+                        ),
+                    )
+                })
                 .child(
-                    inspector_section("Layers", theme).child(
+                    inspector_section("Layers & Group", theme).child(
                         div()
                             .flex()
                             .items_center()
@@ -935,6 +1127,34 @@ pub fn render_inspector(
                                 theme,
                                 cx,
                                 |t, cx| t.bring_selected_to_front(cx),
+                            ))
+                            .when(multi_selected, |d| {
+                                d.child(seg_icon_btn(
+                                    "act-group",
+                                    Icon::Group,
+                                    false,
+                                    theme,
+                                    cx,
+                                    |t, cx| t.group_selected(cx),
+                                ))
+                            })
+                            .when(has_group, |d| {
+                                d.child(seg_icon_btn(
+                                    "act-ungroup",
+                                    Icon::Ungroup,
+                                    false,
+                                    theme,
+                                    cx,
+                                    |t, cx| t.ungroup_selected(cx),
+                                ))
+                            })
+                            .child(seg_icon_btn(
+                                "act-lock",
+                                Icon::Lock(is_locked),
+                                is_locked,
+                                theme,
+                                cx,
+                                |t, cx| t.toggle_lock_selected(cx),
                             )),
                     ),
                 )
@@ -1061,7 +1281,11 @@ pub fn render_bottom_left_controls(
         )
 }
 
-pub fn render_status_pill(app: &CanvasApp, theme: &CanvasTheme) -> impl IntoElement {
+pub fn render_status_pill(
+    app: &CanvasApp,
+    theme: &CanvasTheme,
+    cx: &mut Context<CanvasApp>,
+) -> impl IntoElement {
     let count = app.scene.elements.len();
     let slides = app.slide_count();
     let selected = app.selected_ids.len();
@@ -1080,13 +1304,162 @@ pub fn render_status_pill(app: &CanvasApp, theme: &CanvasTheme) -> impl IntoElem
         .absolute()
         .bottom(px(16.0))
         .right(px(16.0))
-        .h(px(36.0))
-        .px_3()
+        .p(px(3.0))
         .flex()
         .items_center()
-        .text_xs()
-        .text_color(theme.text_muted)
-        .child(text)
+        .gap(px(2.0))
+        .child(
+            div()
+                .px_2p5()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(text),
+        )
+        .child(v_sep(theme))
+        .child(icon_btn("btn-help", Icon::Help, true, theme, cx, |t, cx| {
+            t.toggle_help(cx);
+        }))
+}
+
+pub fn render_help_modal(
+    theme: &CanvasTheme,
+    cx: &mut Context<CanvasApp>,
+) -> impl IntoElement {
+    let shortcuts = [
+        ("H", "Hand (pan)"),
+        ("V / 1", "Select & move"),
+        ("R / 2", "Rectangle"),
+        ("D / 3", "Diamond"),
+        ("E / 4", "Ellipse"),
+        ("A / 5", "Arrow / Line"),
+        ("P / 6", "Freehand pen"),
+        ("T / 7", "Text label"),
+        ("F / 8", "Slide frame"),
+        ("X / 9", "Eraser"),
+        ("Q / L", "Lock active tool"),
+        ("Ctrl+G / +Shift", "Group / Ungroup"),
+        ("Ctrl+Shift+L", "Lock / Unlock item"),
+        ("Ctrl+C / X / V / D", "Copy / Cut / Paste / Dup"),
+        ("Ctrl+Shift+C", "Copy as SVG"),
+        ("Ctrl+Z / Shift+Z", "Undo / Redo"),
+        ("[ / ]", "Send back / Bring front"),
+        ("Ctrl+'", "Toggle dot grid"),
+        ("Shift+1 / Shift+2", "Zoom fit / selection"),
+        ("Ctrl+Shift+P", "Present slides"),
+    ];
+
+    div()
+        .id("help-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(gpui::rgb(0x000000).alpha(if theme.dark { 0.45 } else { 0.25 }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.help_open = false;
+            cx.notify();
+        }))
+        .child(
+            floating_card(theme)
+                .w(px(380.0))
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("Keyboard shortcuts"),
+                        )
+                        .child(icon_btn("help-close", Icon::Close, true, theme, cx, |t, cx| {
+                            t.help_open = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div().flex().flex_col().gap_1p5().children(
+                        shortcuts.into_iter().map(|(k, desc)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(div().text_color(theme.text_muted).child(desc))
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(5.0))
+                                        .bg(theme.surface_subtle)
+                                        .border_1()
+                                        .border_color(theme.panel_border)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child(k),
+                                )
+                        }),
+                    ),
+                ),
+        )
+}
+
+fn seg_text_btn<T: Fn(&mut CanvasApp, &mut Context<CanvasApp>) + 'static>(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    theme: &CanvasTheme,
+    cx: &mut Context<CanvasApp>,
+    handler: T,
+) -> impl IntoElement + use<T> {
+    div()
+        .id(id)
+        .px_2()
+        .h(px(26.0))
+        .rounded(px(7.0))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.0))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active { theme.accent } else { theme.text })
+        .bg(if active {
+            theme.surface_active
+        } else {
+            theme.surface_subtle
+        })
+        .border_1()
+        .border_color(if active {
+            theme.selection
+        } else {
+            gpui::transparent_black()
+        })
+        .when(!active, |el| el.hover(|s| s.bg(theme.surface_hover)))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            handler(this, cx);
+        }))
+        .child(label)
 }
 
 pub fn render_toast(toast: &Toast, theme: &CanvasTheme) -> impl IntoElement {

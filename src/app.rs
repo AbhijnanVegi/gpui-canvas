@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -9,16 +10,20 @@ use gpui::{
 
 use crate::geometry::{Rect, Vec2, Viewport, constrain_square, snap_angle_45};
 use crate::hit_test::{
-    Handle, apply_resize_handle, hit_test_handles, hit_test_marquee, hit_test_scene,
+    Handle, SnapGuide, apply_resize_handle, compute_snap, hit_test_handles, hit_test_marquee,
+    hit_test_scene,
 };
 use crate::io::{
-    AppSettings, SavedDiagram, default_svg_path, diagrams_dir, export_svg_to_file,
-    list_saved_diagrams, load_scene, load_settings, new_diagram_path, parse_clipboard_elements,
-    save_scene, save_settings, serialize_clipboard_elements,
+    AppSettings, SavedDiagram, default_svg_path, diagrams_dir, export_elements_svg,
+    export_svg_to_file, list_saved_diagrams, load_scene, load_settings, new_diagram_path,
+    parse_clipboard_elements, save_scene, save_settings, serialize_clipboard_elements,
 };
-use crate::render::{ActiveTextRender, CanvasTheme, RenderSnapshot, canvas_layer, selection_pad_world};
+use crate::render::{
+    ActiveTextRender, CanvasTheme, RenderSnapshot, canvas_layer, selection_pad_world,
+};
 use crate::scene::{
-    Element, ElementKind, FontFamily, History, Scene, Style, TEXT_FONT_SIZE, Tool, format_hex,
+    AlignOp, Element, ElementKind, FillStyle, FontFamily, History, Scene, StrokeStyle, Style,
+    TEXT_FONT_SIZE, Tool, format_hex,
 };
 use crate::ui;
 
@@ -37,6 +42,8 @@ enum DragAction {
         last_world: Vec2,
         moved: bool,
         pre_drag_snapshot: Vec<Element>,
+        unsnapped_bounds: Rect,
+        snap_offset: Vec2,
     },
     ResizeElement {
         id: u64,
@@ -56,6 +63,10 @@ enum DragAction {
         start: Vec2,
         current: Vec2,
     },
+    DrawDiamond {
+        start: Vec2,
+        current: Vec2,
+    },
     DrawEllipse {
         start: Vec2,
         current: Vec2,
@@ -70,6 +81,10 @@ enum DragAction {
     DrawFrame {
         start: Vec2,
         current: Vec2,
+    },
+    Erase {
+        marked_ids: Vec<u64>,
+        trail: Vec<Vec2>,
     },
 }
 
@@ -113,16 +128,21 @@ pub struct CanvasApp {
     pub tool_locked: bool,
     pub style: Style,
     pub arrowhead_default: bool,
+    pub arrow_start_default: bool,
+    pub text_font_size_default: f32,
     pub selected_ids: Vec<u64>,
     pub hovered_id: Option<u64>,
     pub hovered_handle: Option<Handle>,
     pub file_path: PathBuf,
     pub dirty: bool,
     pub menu_open: bool,
+    pub help_open: bool,
     pub recent_diagrams: Vec<SavedDiagram>,
     pub dark_mode: bool,
+    pub show_grid: bool,
     pub presentation: Option<PresentationState>,
     camera_anim: Option<CameraAnim>,
+    snap_guides: Vec<SnapGuide>,
     pub toast: Option<Toast>,
     pub last_viewport_size: Vec2,
     last_mouse_screen: Vec2,
@@ -178,16 +198,21 @@ impl CanvasApp {
             tool_locked: false,
             style: Style::default(),
             arrowhead_default: true,
+            arrow_start_default: false,
+            text_font_size_default: TEXT_FONT_SIZE,
             selected_ids: Vec::new(),
             hovered_id: None,
             hovered_handle: None,
             file_path,
             dirty: false,
             menu_open: false,
+            help_open: false,
             recent_diagrams: Vec::new(),
             dark_mode: settings.dark_mode,
+            show_grid: settings.show_grid,
             presentation: None,
             camera_anim: None,
+            snap_guides: Vec::new(),
             toast,
             last_viewport_size: Vec2::new(1280.0, 800.0),
             last_mouse_screen: Vec2::new(640.0, 400.0),
@@ -219,8 +244,10 @@ impl CanvasApp {
     pub fn show_inspector(&self) -> bool {
         self.presentation.is_none()
             && !self.menu_open
+            && !self.help_open
             && !self.is_editing_text()
-            && (!self.selected_ids.is_empty() || self.tool != Tool::Select)
+            && (!self.selected_ids.is_empty()
+                || !matches!(self.tool, Tool::Select | Tool::Hand | Tool::Eraser))
     }
 
     pub fn is_presenting(&self) -> bool {
@@ -604,12 +631,300 @@ impl CanvasApp {
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.dark_mode = !self.dark_mode;
-        if let Err(err) = save_settings(&AppSettings {
-            dark_mode: self.dark_mode,
-        }) {
-            self.show_toast(format!("Failed to save theme: {err}"), true);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub fn toggle_grid(&mut self, cx: &mut Context<Self>) {
+        self.show_grid = !self.show_grid;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub fn toggle_help(&mut self, cx: &mut Context<Self>) {
+        self.help_open = !self.help_open;
+        if self.help_open {
+            self.menu_open = false;
         }
         cx.notify();
+    }
+
+    fn persist_settings(&mut self) {
+        if let Err(err) = save_settings(&AppSettings {
+            dark_mode: self.dark_mode,
+            show_grid: self.show_grid,
+        }) {
+            self.show_toast(format!("Failed to save settings: {err}"), true);
+        }
+    }
+
+    pub fn set_fill_style(&mut self, fill_style: FillStyle, cx: &mut Context<Self>) {
+        self.style.filled = true;
+        self.style.fill_style = fill_style;
+        if !self.selected_ids.is_empty() {
+            self.record_history();
+            let ids = self.selected_ids.clone();
+            for id in ids {
+                if let Some(el) = self.scene.find_mut(id) {
+                    el.style.filled = true;
+                    el.style.fill_style = fill_style;
+                }
+            }
+            self.dirty = true;
+        }
+        cx.notify();
+    }
+
+    pub fn set_stroke_style(&mut self, stroke_style: StrokeStyle, cx: &mut Context<Self>) {
+        self.style.stroke_style = stroke_style;
+        if !self.selected_ids.is_empty() {
+            self.record_history();
+            let ids = self.selected_ids.clone();
+            for id in ids {
+                if let Some(el) = self.scene.find_mut(id) {
+                    el.style.stroke_style = stroke_style;
+                }
+            }
+            self.dirty = true;
+        }
+        cx.notify();
+    }
+
+    pub fn set_rounded(&mut self, rounded: bool, cx: &mut Context<Self>) {
+        self.style.rounded = rounded;
+        if !self.selected_ids.is_empty() {
+            self.record_history();
+            let ids = self.selected_ids.clone();
+            for id in ids {
+                if let Some(el) = self.scene.find_mut(id) {
+                    el.style.rounded = rounded;
+                }
+            }
+            self.dirty = true;
+        }
+        cx.notify();
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let clamped = opacity.clamp(0.1, 1.0);
+        self.style.opacity = clamped;
+        if !self.selected_ids.is_empty() {
+            self.record_history();
+            let ids = self.selected_ids.clone();
+            for id in ids {
+                if let Some(el) = self.scene.find_mut(id) {
+                    el.style.opacity = clamped;
+                }
+            }
+            self.dirty = true;
+        }
+        cx.notify();
+    }
+
+    pub fn set_text_font_size(&mut self, size_px: f32, cx: &mut Context<Self>) {
+        self.text_font_size_default = size_px;
+        if let Some(edit) = &mut self.text_edit
+            && !edit.is_frame_title
+        {
+            edit.font_size = size_px;
+        }
+        if !self.selected_ids.is_empty() && self.text_edit.is_none() {
+            let text_ids: Vec<u64> = self
+                .selected_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    matches!(
+                        self.scene.find(*id).map(|e| &e.kind),
+                        Some(ElementKind::Text { .. })
+                    )
+                })
+                .collect();
+            if !text_ids.is_empty() {
+                self.record_history();
+                for id in text_ids {
+                    if let Some(el) = self.scene.find_mut(id)
+                        && let ElementKind::Text { font_size, .. } = &mut el.kind
+                    {
+                        *font_size = size_px;
+                    }
+                }
+                self.dirty = true;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_arrow_start(&mut self, cx: &mut Context<Self>) {
+        let next = !self.active_arrow_start();
+        self.arrow_start_default = next;
+        let arrow_ids: Vec<u64> = self
+            .selected_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                matches!(
+                    self.scene.find(*id).map(|e| &e.kind),
+                    Some(ElementKind::Arrow { .. })
+                )
+            })
+            .collect();
+        if !arrow_ids.is_empty() {
+            self.record_history();
+            for id in arrow_ids {
+                if let Some(el) = self.scene.find_mut(id)
+                    && let ElementKind::Arrow { arrow_start, .. } = &mut el.kind
+                {
+                    *arrow_start = next;
+                }
+            }
+            self.dirty = true;
+        }
+        cx.notify();
+    }
+
+    pub fn active_arrow_start(&self) -> bool {
+        if let Some(el) = self.selected_ids.iter().find_map(|id| {
+            let el = self.scene.find(*id)?;
+            matches!(el.kind, ElementKind::Arrow { .. }).then_some(el)
+        }) && let ElementKind::Arrow { arrow_start, .. } = el.kind
+        {
+            return arrow_start;
+        }
+        self.arrow_start_default
+    }
+
+    pub fn active_text_font_size(&self) -> f32 {
+        if let Some(edit) = &self.text_edit
+            && !edit.is_frame_title
+        {
+            return edit.font_size;
+        }
+        if let Some(el) = self.selected_ids.iter().find_map(|id| {
+            let el = self.scene.find(*id)?;
+            matches!(el.kind, ElementKind::Text { .. }).then_some(el)
+        }) && let ElementKind::Text { font_size, .. } = el.kind
+        {
+            return font_size;
+        }
+        self.text_font_size_default
+    }
+
+    pub fn has_grouped_selection(&self) -> bool {
+        self.selected_ids
+            .iter()
+            .any(|id| self.scene.find(*id).is_some_and(|e| e.group_id.is_some()))
+    }
+
+    pub fn selection_is_locked(&self) -> bool {
+        !self.selected_ids.is_empty()
+            && self
+                .selected_ids
+                .iter()
+                .all(|id| self.scene.find(*id).is_some_and(|e| e.locked))
+    }
+
+    pub fn group_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected_ids.len() < 2 {
+            return;
+        }
+        let snapshot = self.scene.elements.clone();
+        if self.scene.group_elements(&self.selected_ids).is_some() {
+            self.history.record(snapshot);
+            self.dirty = true;
+            self.show_toast("Grouped selection", false);
+            cx.notify();
+        }
+    }
+
+    pub fn ungroup_selected(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.scene.elements.clone();
+        if self.scene.ungroup_elements(&self.selected_ids) {
+            self.history.record(snapshot);
+            self.dirty = true;
+            self.show_toast("Ungrouped", false);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_lock_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let next = !self.selection_is_locked();
+        self.record_history();
+        let ids = self.selected_ids.clone();
+        for id in ids {
+            if let Some(el) = self.scene.find_mut(id) {
+                el.locked = next;
+            }
+        }
+        self.dirty = true;
+        self.show_toast(if next { "Locked" } else { "Unlocked" }, false);
+        cx.notify();
+    }
+
+    pub fn align_selected(&mut self, op: AlignOp, cx: &mut Context<Self>) {
+        if self.selected_ids.len() < 2 {
+            return;
+        }
+        let snapshot = self.scene.elements.clone();
+        if self.scene.align_elements(&self.selected_ids, op) {
+            self.history.record(snapshot);
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub fn copy_as_svg(&mut self, cx: &mut Context<Self>) {
+        let elements: Vec<Element> = if self.selected_ids.is_empty() {
+            self.scene.elements.clone()
+        } else {
+            self.scene
+                .elements
+                .iter()
+                .filter(|e| self.selected_ids.contains(&e.id))
+                .cloned()
+                .collect()
+        };
+        if elements.is_empty() {
+            self.show_toast("Nothing to copy as SVG", false);
+            cx.notify();
+            return;
+        }
+        let svg = export_elements_svg(&elements, None);
+        cx.write_to_clipboard(ClipboardItem::new_string(svg));
+        self.show_toast("Copied SVG to clipboard", false);
+        cx.notify();
+    }
+
+    pub fn zoom_to_fit(&mut self, cx: &mut Context<Self>) {
+        let Some(bounds) = self.scene.content_bounds() else {
+            self.reset_view(cx);
+            return;
+        };
+        let target = Viewport::fit_rect(bounds, self.last_viewport_size, 64.0);
+        self.animate_camera_to(target, 220);
+        cx.notify();
+    }
+
+    pub fn zoom_to_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(bounds) = self.scene.selection_bounds(&self.selected_ids) else {
+            self.zoom_to_fit(cx);
+            return;
+        };
+        let target = Viewport::fit_rect(bounds, self.last_viewport_size, 80.0);
+        self.animate_camera_to(target, 220);
+        cx.notify();
+    }
+
+    pub fn selected_has_corners(&self) -> bool {
+        matches!(self.tool, Tool::Rect | Tool::Diamond)
+            || self.selected_ids.iter().any(|id| {
+                self.scene.find(*id).is_some_and(|e| {
+                    matches!(e.kind, ElementKind::Rect { .. } | ElementKind::Diamond { .. })
+                })
+            })
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -722,9 +1037,17 @@ impl CanvasApp {
         self.paste_count = self.paste_count.saturating_add(1);
         let shift = PASTE_STEP * self.paste_count as f32;
         self.record_history();
+        let mut group_map: HashMap<u64, u64> = HashMap::new();
         let mut new_ids = Vec::with_capacity(elements.len());
         for mut el in elements {
             el.id = self.scene.alloc_id();
+            el.locked = false;
+            if let Some(old_g) = el.group_id {
+                let new_g = *group_map
+                    .entry(old_g)
+                    .or_insert_with(|| self.scene.alloc_id());
+                el.group_id = Some(new_g);
+            }
             el.translate(Vec2::new(shift, shift));
             new_ids.push(el.id);
             self.scene.elements.push(el);
@@ -758,9 +1081,17 @@ impl CanvasApp {
             return;
         }
         self.record_history();
+        let mut group_map: HashMap<u64, u64> = HashMap::new();
         let mut new_ids = Vec::with_capacity(clones.len());
         for mut el in clones {
             el.id = self.scene.alloc_id();
+            el.locked = false;
+            if let Some(old_g) = el.group_id {
+                let new_g = *group_map
+                    .entry(old_g)
+                    .or_insert_with(|| self.scene.alloc_id());
+                el.group_id = Some(new_g);
+            }
             el.translate(Vec2::new(PASTE_STEP, PASTE_STEP));
             new_ids.push(el.id);
             self.scene.elements.push(el);
@@ -835,14 +1166,20 @@ impl CanvasApp {
     }
 
     pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        if self.selected_ids.is_empty() {
+        let deletable: Vec<u64> = self
+            .selected_ids
+            .iter()
+            .copied()
+            .filter(|id| self.scene.find(*id).is_some_and(|e| !e.locked))
+            .collect();
+        if deletable.is_empty() {
             return;
         }
-        let ids = std::mem::take(&mut self.selected_ids);
         self.record_history();
-        for id in ids {
-            self.scene.remove(id);
+        for id in &deletable {
+            self.scene.remove(*id);
         }
+        self.selected_ids.retain(|id| !deletable.contains(id));
         self.hovered_id = None;
         self.hovered_handle = None;
         self.dirty = true;
@@ -1042,6 +1379,9 @@ impl CanvasApp {
             DragAction::DrawRect { start, current } => ElementKind::Rect {
                 rect: Rect::from_points(*start, *current),
             },
+            DragAction::DrawDiamond { start, current } => ElementKind::Diamond {
+                rect: Rect::from_points(*start, *current),
+            },
             DragAction::DrawEllipse { start, current } => ElementKind::Ellipse {
                 rect: Rect::from_points(*start, *current),
             },
@@ -1051,6 +1391,7 @@ impl CanvasApp {
             DragAction::DrawArrow { start, current } => ElementKind::Arrow {
                 start: *start,
                 end: *current,
+                arrow_start: self.arrow_start_default,
                 arrowhead: self.arrowhead_default,
             },
             DragAction::DrawFrame { start, current } => ElementKind::Frame {
@@ -1063,6 +1404,8 @@ impl CanvasApp {
             id: 0,
             kind,
             style: self.style.clone(),
+            group_id: None,
+            locked: false,
         })
     }
 
@@ -1096,6 +1439,9 @@ impl CanvasApp {
         }
         let id = self.selected_ids[0];
         let el = self.scene.find(id)?;
+        if el.locked {
+            return None;
+        }
         let pad = selection_pad_world(self.scene.viewport);
         let tol = 10.0 / self.scene.viewport.zoom.max(0.25);
         let handle = hit_test_handles(el, world, pad, tol)?;
@@ -1128,6 +1474,12 @@ impl CanvasApp {
             return;
         }
 
+        if self.help_open {
+            self.help_open = false;
+            cx.notify();
+            return;
+        }
+
         if self.menu_open {
             self.menu_open = false;
             cx.notify();
@@ -1143,6 +1495,22 @@ impl CanvasApp {
         }
 
         match self.tool {
+            Tool::Hand => {
+                self.drag = Some(DragAction::Pan { last_screen: screen });
+            }
+            Tool::Eraser => {
+                let tol = 12.0 / self.scene.viewport.zoom.max(0.25);
+                let mut marked = Vec::new();
+                if let Some(id) = hit_test_scene(&self.scene, world, tol)
+                    && self.scene.find(id).is_some_and(|e| !e.locked)
+                {
+                    marked.push(id);
+                }
+                self.drag = Some(DragAction::Erase {
+                    marked_ids: marked,
+                    trail: vec![world],
+                });
+            }
             Tool::Select => {
                 // 1) Check resize / endpoint handles on single selected element first.
                 if !shift && let Some((id, handle)) = self.hit_test_single_selection_handle(world)
@@ -1179,13 +1547,36 @@ impl CanvasApp {
                             cx.notify();
                             return;
                         }
+                        // Excalidraw-style double-click inside Rect/Diamond/Ellipse creates centered label!
+                        if let Some(el) = self.scene.find(id)
+                            && matches!(
+                                el.kind,
+                                ElementKind::Rect { .. }
+                                    | ElementKind::Diamond { .. }
+                                    | ElementKind::Ellipse { .. }
+                            )
+                        {
+                            let c = el.bounds().center();
+                            let style = el.style.clone();
+                            self.selected_ids.clear();
+                            self.text_edit = Some(TextEditState {
+                                editing_id: None,
+                                position: Vec2::new(c.x - 40.0, c.y - self.text_font_size_default * 0.65),
+                                content: String::new(),
+                                font_size: self.text_font_size_default,
+                                style,
+                                is_frame_title: false,
+                            });
+                            cx.notify();
+                            return;
+                        }
                     } else {
                         self.selected_ids.clear();
                         self.text_edit = Some(TextEditState {
                             editing_id: None,
                             position: world,
                             content: String::new(),
-                            font_size: TEXT_FONT_SIZE,
+                            font_size: self.text_font_size_default,
                             style: self.style.clone(),
                             is_frame_title: false,
                         });
@@ -1195,14 +1586,20 @@ impl CanvasApp {
                 }
 
                 if let Some(id) = hit {
+                    let group_members = self.scene.expand_with_groups(&[id]);
                     if shift {
-                        if let Some(pos) = self.selected_ids.iter().position(|s| *s == id) {
-                            self.selected_ids.remove(pos);
+                        let all_selected = group_members.iter().all(|m| self.selected_ids.contains(m));
+                        if all_selected {
+                            self.selected_ids.retain(|s| !group_members.contains(s));
                         } else {
-                            self.selected_ids.push(id);
+                            for m in group_members {
+                                if !self.selected_ids.contains(&m) {
+                                    self.selected_ids.push(m);
+                                }
+                            }
                         }
                     } else if !self.selected_ids.contains(&id) {
-                        self.selected_ids = vec![id];
+                        self.selected_ids = group_members;
                     }
 
                     if self.selected_ids.len() == 1
@@ -1211,12 +1608,24 @@ impl CanvasApp {
                         self.style = el.style.clone();
                     }
 
-                    if self.selected_ids.contains(&id) {
+                    let movable: Vec<u64> = self
+                        .selected_ids
+                        .iter()
+                        .copied()
+                        .filter(|mid| self.scene.find(*mid).is_some_and(|e| !e.locked))
+                        .collect();
+                    if self.selected_ids.contains(&id) && !movable.is_empty() {
+                        let bounds = self
+                            .scene
+                            .selection_bounds(&movable)
+                            .unwrap_or_default();
                         self.drag = Some(DragAction::MoveSelection {
-                            ids: self.selected_ids.clone(),
+                            ids: movable,
                             last_world: world,
                             moved: false,
                             pre_drag_snapshot: self.scene.elements.clone(),
+                            unsnapped_bounds: bounds,
+                            snap_offset: Vec2::ZERO,
                         });
                     }
                 } else {
@@ -1238,6 +1647,13 @@ impl CanvasApp {
             Tool::Rect => {
                 self.selected_ids.clear();
                 self.drag = Some(DragAction::DrawRect {
+                    start: world,
+                    current: world,
+                });
+            }
+            Tool::Diamond => {
+                self.selected_ids.clear();
+                self.drag = Some(DragAction::DrawDiamond {
                     start: world,
                     current: world,
                 });
@@ -1268,7 +1684,7 @@ impl CanvasApp {
                     editing_id: None,
                     position: world,
                     content: String::new(),
-                    font_size: TEXT_FONT_SIZE,
+                    font_size: self.text_font_size_default,
                     style: self.style.clone(),
                     is_frame_title: false,
                 });
@@ -1334,13 +1750,26 @@ impl CanvasApp {
                 ids,
                 last_world,
                 moved,
+                unsnapped_bounds,
+                snap_offset,
                 ..
             }) => {
-                let delta = world.sub(*last_world);
-                if delta.length() > 1e-4 {
+                let raw_delta = world.sub(*last_world);
+                if raw_delta.length() > 1e-4 {
+                    unsnapped_bounds.x += raw_delta.x;
+                    unsnapped_bounds.y += raw_delta.y;
+                    let (new_snap, guides) = if shift {
+                        (Vec2::ZERO, Vec::new())
+                    } else {
+                        let threshold = 6.0 / zoom.max(0.25);
+                        compute_snap(&self.scene, ids, *unsnapped_bounds, threshold)
+                    };
+                    let apply_delta = raw_delta.add(new_snap).sub(*snap_offset);
+                    *snap_offset = new_snap;
+                    self.snap_guides = guides;
                     for id in ids.iter() {
                         if let Some(el) = self.scene.find_mut(*id) {
-                            el.translate(delta);
+                            el.translate(apply_delta);
                         }
                     }
                     *last_world = world;
@@ -1407,12 +1836,31 @@ impl CanvasApp {
                 }
             }
             Some(DragAction::DrawRect { start, current })
+            | Some(DragAction::DrawDiamond { start, current })
             | Some(DragAction::DrawEllipse { start, current }) => {
                 *current = if shift {
                     constrain_square(*start, world)
                 } else {
                     world
                 };
+            }
+            Some(DragAction::Erase { marked_ids, trail }) => {
+                let tol = 12.0 / zoom.max(0.25);
+                if let Some(id) = hit_test_scene(&self.scene, world, tol)
+                    && self.scene.find(id).is_some_and(|e| !e.locked)
+                    && !marked_ids.contains(&id)
+                {
+                    marked_ids.push(id);
+                }
+                if trail
+                    .last()
+                    .is_none_or(|p| p.distance(world) >= 2.0 / zoom.max(0.25))
+                {
+                    trail.push(world);
+                    if trail.len() > 28 {
+                        trail.remove(0);
+                    }
+                }
             }
             Some(DragAction::DrawFreehand { points }) => {
                 let min_world_dist = FREEHAND_MIN_DIST_PX / zoom.max(0.25);
@@ -1449,11 +1897,24 @@ impl CanvasApp {
     }
 
     fn finish_drag(&mut self) {
+        self.snap_guides.clear();
         let Some(drag) = self.drag.take() else {
             return;
         };
         match drag {
             DragAction::Pan { .. } | DragAction::Marquee { .. } => {}
+            DragAction::Erase { marked_ids, .. } => {
+                if !marked_ids.is_empty() {
+                    self.record_history();
+                    for id in &marked_ids {
+                        self.scene.remove(*id);
+                    }
+                    self.selected_ids.retain(|id| !marked_ids.contains(id));
+                    self.hovered_id = None;
+                    self.hovered_handle = None;
+                    self.dirty = true;
+                }
+            }
             DragAction::MoveSelection {
                 moved,
                 pre_drag_snapshot,
@@ -1481,6 +1942,20 @@ impl CanvasApp {
                     let id = self
                         .scene
                         .push_element(ElementKind::Rect { rect: r }, self.style.clone());
+                    self.selected_ids = vec![id];
+                    if !self.tool_locked {
+                        self.tool = Tool::Select;
+                    }
+                    self.dirty = true;
+                }
+            }
+            DragAction::DrawDiamond { start, current } => {
+                let r = Rect::from_points(start, current);
+                if r.w >= 3.0 || r.h >= 3.0 {
+                    self.record_history();
+                    let id = self
+                        .scene
+                        .push_element(ElementKind::Diamond { rect: r }, self.style.clone());
                     self.selected_ids = vec![id];
                     if !self.tool_locked {
                         self.tool = Tool::Select;
@@ -1519,6 +1994,7 @@ impl CanvasApp {
                         ElementKind::Arrow {
                             start,
                             end: current,
+                            arrow_start: self.arrow_start_default,
                             arrowhead: self.arrowhead_default,
                         },
                         self.style.clone(),
@@ -1686,11 +2162,16 @@ impl CanvasApp {
         // Ctrl/Cmd shortcuts
         if ctrl {
             match key {
+                "c" if shift => self.copy_as_svg(cx),
                 "c" => self.copy_selected(cx),
                 "x" => self.cut_selected(cx),
                 "v" => self.paste_from_clipboard(cx),
                 "d" => self.duplicate_selected(cx),
                 "a" => self.select_all(cx),
+                "g" if shift => self.ungroup_selected(cx),
+                "g" => self.group_selected(cx),
+                "l" if shift => self.toggle_lock_selected(cx),
+                "'" => self.toggle_grid(cx),
                 "z" if shift => self.redo(cx),
                 "z" => self.undo(cx),
                 "y" => self.redo(cx),
@@ -1711,23 +2192,36 @@ impl CanvasApp {
         }
 
         let nudge = if shift { 10.0 } else { 1.0 };
+        if shift && (key == "!" || key == "1") {
+            self.zoom_to_fit(cx);
+            return;
+        }
+        if shift && (key == "@" || key == "2") {
+            self.zoom_to_selection(cx);
+            return;
+        }
+        if key == "?" || (shift && key == "/") {
+            self.toggle_help(cx);
+            return;
+        }
         match key {
+            "h" => self.set_tool(Tool::Hand, cx),
             "v" | "1" => self.set_tool(Tool::Select, cx),
             "r" | "2" => self.set_tool(Tool::Rect, cx),
-            "e" | "3" => self.set_tool(Tool::Ellipse, cx),
-            "p" | "4" => self.set_tool(Tool::Freehand, cx),
+            "d" | "3" => self.set_tool(Tool::Diamond, cx),
+            "e" | "4" => self.set_tool(Tool::Ellipse, cx),
             "a" | "5" => self.set_tool(Tool::Arrow, cx),
-            "t" | "6" => self.set_tool(Tool::Text, cx),
-            "f" | "7" => self.set_tool(Tool::Frame, cx),
+            "p" | "6" => self.set_tool(Tool::Freehand, cx),
+            "t" | "7" => self.set_tool(Tool::Text, cx),
+            "f" | "8" => self.set_tool(Tool::Frame, cx),
+            "x" | "9" => self.set_tool(Tool::Eraser, cx),
             "q" | "l" => self.toggle_tool_lock(cx),
             "]" => self.bring_selected_to_front(cx),
             "[" => self.send_selected_to_back(cx),
             "escape" => {
-                if self.is_presenting() {
-            return;
-        }
-
-        if self.menu_open {
+                if self.help_open {
+                    self.help_open = false;
+                } else if self.menu_open {
                     self.menu_open = false;
                 } else if self.drag.is_some() {
                     self.drag = None;
@@ -1784,6 +2278,8 @@ impl CanvasApp {
             return CursorStyle::OpenHand;
         }
         match self.tool {
+            Tool::Hand => CursorStyle::OpenHand,
+            Tool::Eraser => CursorStyle::Crosshair,
             Tool::Select => {
                 if matches!(self.drag, Some(DragAction::MoveSelection { .. })) {
                     CursorStyle::ClosedHand
@@ -1794,9 +2290,12 @@ impl CanvasApp {
                 }
             }
             Tool::Text => CursorStyle::IBeam,
-            Tool::Rect | Tool::Ellipse | Tool::Freehand | Tool::Arrow | Tool::Frame => {
-                CursorStyle::Crosshair
-            }
+            Tool::Rect
+            | Tool::Diamond
+            | Tool::Ellipse
+            | Tool::Freehand
+            | Tool::Arrow
+            | Tool::Frame => CursorStyle::Crosshair,
         }
     }
 }
@@ -1827,6 +2326,11 @@ impl Render for CanvasApp {
             }
         }
 
+        let (erasing_ids, eraser_trail) = match &self.drag {
+            Some(DragAction::Erase { marked_ids, trail }) => (marked_ids.clone(), trail.clone()),
+            _ => (Vec::new(), Vec::new()),
+        };
+
         let presenting = self.is_presenting();
         let theme = self.theme();
         let snapshot = RenderSnapshot {
@@ -1834,6 +2338,9 @@ impl Render for CanvasApp {
             elements: self.scene.elements.clone(),
             selected_ids: self.selected_ids.clone(),
             hovered_id: self.hovered_id,
+            erasing_ids,
+            eraser_trail,
+            snap_guides: self.snap_guides.clone(),
             marquee: self.current_marquee(),
             draft: self.current_draft(),
             active_text: self.text_edit.as_ref().map(|t| ActiveTextRender {
@@ -1844,6 +2351,7 @@ impl Render for CanvasApp {
                 style: t.style.clone(),
             }),
             presenting,
+            show_grid: self.show_grid,
             theme,
         };
 
@@ -1915,10 +2423,13 @@ impl Render for CanvasApp {
                         d.child(ui::render_inspector(self, &theme, cx))
                     })
                     .child(ui::render_bottom_left_controls(self, &theme, cx))
-                    .child(ui::render_status_pill(self, &theme))
+                    .child(ui::render_status_pill(self, &theme, cx))
             })
             .when(presenting, |d| {
                 d.child(ui::render_presentation_hud(self, &theme, cx))
+            })
+            .when(self.help_open, |d| {
+                d.child(ui::render_help_modal(&theme, cx))
             })
             .when_some(self.active_toast().cloned(), |d, toast| {
                 d.child(ui::render_toast(&toast, &theme))

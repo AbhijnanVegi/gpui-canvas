@@ -1,30 +1,37 @@
 # gpui-canvas
 
-A local-first infinite canvas whiteboard and diagram tool built with Rust and [GPUI](https://gpui.rs) (`gpui` 0.3 / `gpui_platform` 0.3), styled after Excalidraw and tldraw.
+A local-first infinite canvas whiteboard, diagramming, and presentation tool built with Rust and [GPUI](https://gpui.rs) (`gpui` 0.3 / `gpui_platform` 0.3), inspired by **Excalidraw** and **tldraw**.
 
 ## Features
 
-- **Infinite canvas:** Pan with middle-drag, `Space` + left-drag, or scroll/trackpad; zoom centered on cursor with `Ctrl+scroll` or `+` / `-` / `0`. Adaptive dot grid with subtle origin crosshair.
-- **Tools (floating toolbar with vector icons + keyboard shortcuts):**
-  - `V` / `1` — **Select / Move**: click or drag a **marquee box** to multi-select, `Shift+Click` to toggle, `Ctrl+A` to select all, hover outlines, **8 resize handles** (and arrow endpoint handles; hold `Shift` to keep aspect ratio or snap 45°), arrow keys nudge (`Shift` for 10px), `Delete`/`Backspace` to delete, double-click text to edit or empty canvas to add text.
-  - `R` / `2` — **Rectangle** (hold `Shift` for square)
-  - `E` / `3` — **Ellipse** (hold `Shift` for circle)
-  - `P` / `4` — **Freehand pen** (smoothed quadratic polyline)
-  - `A` / `5` — **Arrow / Line** (hold `Shift` to snap to 45°, toggle arrowhead in style bar)
-  - `T` / `6` — **Text label** (click anywhere to place and type inline; `Enter` adds a newline, `Ctrl+Enter` / `Esc` / click away commits)
-  - `Q` / `L` — **Tool lock** (off by default: placing a shape returns to Select like Excalidraw; lock on to keep drawing repeatedly)
-- **Copy / Cut / Paste / Duplicate:**
-  - `Ctrl+C` copies selected element(s) as structured JSON to the OS clipboard (with in-memory fallback).
-  - `Ctrl+X` cuts selected element(s).
-  - `Ctrl+V` pastes canvas elements with cascading offset — or pastes plain text from any app as a new Text label at the cursor! Also works inside inline text editing.
-  - `Ctrl+D` duplicates selected element(s) in place with offset.
-- **Styling, layering & history:**
-  - 6 stroke colors, 3 stroke widths (`S`/`M`/`L`), Fill toggle, **Clean / Sketch** hand-drawn wobble toggle, dark/light theme toggle (`#fcfcfd` paper light mode).
-  - `]` / `[` bring to front / send to back, contextual selection action pill, undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`).
-- **Local-first persistence & export:**
-  - Save (`Ctrl+S`) and load (`Ctrl+O`) versioned JSON with atomic writes.
-  - Default path: `$XDG_DATA_HOME/gpui-canvas/scene.json` (override by passing a path argument).
-  - Export standalone SVG (`Ctrl+E` or **SVG** button) next to the scene JSON file.
+- **Infinite canvas:** Pan with the **Hand** tool (`H`), `Space`+drag, middle-drag, or scroll/trackpad; zoom centered on cursor with `Ctrl+scroll` or `+` / `-` / `0`. Adaptive dot grid (`Ctrl+'` to toggle, persisted). `Shift+1` zoom to fit, `Shift+2` zoom to selection.
+- **Full Excalidraw-style toolbar (with vector icons + tool lock `Q`/`L`):**
+  - `H` — **Hand** (pan with plain left-drag)
+  - `V` / `1` — **Select / Move**: marquee multi-select, `Shift+Click`, `Ctrl+A`, hover outlines, **8 resize handles** & arrow endpoints, smart **alignment snap guides** (hold `Shift` to disable), arrow-key nudging (`Shift` for 10px), `Delete`/`Backspace` delete.
+  - `R` / `2` — **Rectangle** (adaptive rounded corners, sharp/round toggle, `Shift` for square)
+  - `D` / `3` — **Diamond** (flowchart decision node, `Shift` for square)
+  - `E` / `4` — **Ellipse** (smooth Catmull-Rom Bézier in Sketch mode, `Shift` for circle)
+  - `A` / `5` — **Arrow / Line** (bidirectional start/end arrowhead toggles, `Shift` snaps 45°)
+  - `P` / `6` — **Freehand pen** (smoothed quadratic polyline)
+  - `T` / `7` — **Text label** (bundled **Excalifont**, plus `Sans` & `Mono`; `S`/`M`/`L`/`XL` sizes; double-click inside shapes to drop centered labels)
+  - `F` / `8` — **Slide Frame** (click for 16:9 `960×540` slide or drag; double-click to rename)
+  - `X` / `9` — **Eraser** (swipe across unlocked objects to delete on release in one undo step)
+- **Inspector properties:**
+  - 6 Excalidraw stroke colors, **Fill style** (None / Hachure / Cross-hatch / Solid), **Stroke width** (Thin / Bold / Heavy), **Stroke style** (Solid / Dashed / Dotted), **Sloppiness** (Clean / Sketch), **Edges** (Sharp / Round), **Opacity** (`25`/`50`/`75`/`100%`), **Font family & size**, **Arrowheads** (Start / End).
+- **Groups, locking, alignment & layers:**
+  - `Ctrl+G` / `Ctrl+Shift+G` group & ungroup (remapped cleanly on paste/duplicate).
+  - `Ctrl+Shift+L` lock / unlock elements so they can't be moved, resized, deleted, or erased.
+  - Align Left / Center / Right / Top / Middle / Bottom when ≥2 elements are selected.
+  - `[` / `]` send to back / bring to front.
+- **Clipboard, persistence & export:**
+  - `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+D` (OS clipboard JSON envelope + plain text paste + in-memory fallback).
+  - `Ctrl+Shift+C` **Copy as SVG** directly to the OS clipboard.
+  - Hamburger menu lists previous diagrams from `$XDG_DATA_HOME/gpui-canvas/` (New, Open, Delete, Save, Export SVG, Copy as SVG, Present, Grid toggle, Clear).
+  - Persistent dark/light theme and grid preference in `settings.json`.
+- **Presentation Mode (`Ctrl+Shift+P` or Play button):**
+  - Full-bleed view hiding editing chrome, dot grid, and frame outlines.
+  - Smooth animated ease-out camera transitions between slides, minimal bottom-center HUD, `←`/`→`/`Space`/`Enter`/`1`–`9`/`Esc` controls.
+- **Keyboard shortcuts modal (`?` or bottom-right `?` button).**
 
 ## Run
 
@@ -42,10 +49,12 @@ cargo test
 
 ## Architecture
 
-- `src/geometry.rs` — `Vec2`, `Rect`, `Viewport` (`screen_to_world` / `world_to_screen` / `zoom_at`), geometry helpers.
-- `src/scene.rs` — `Scene`, `Element`, `ElementKind`, `Style`, `Tool`, `History` (undo/redo), scaling & z-order helpers.
-- `src/hit_test.rs` — Shape hit testing, handle positions & resizing, and marquee selection.
-- `src/io.rs` — Atomic JSON save/load, clipboard envelope serialization, and standalone SVG export.
-- `src/render.rs` — GPUI `canvas()` painting (dot grid, clean & sketch shapes, arrows, text, hover outline, selection handles, marquee box).
-- `src/ui.rs` — Floating toolbar with vector icons, tool lock, contextual selection pill, style bar, actions pill, zoom/status pill, and toast banner.
-- `src/app.rs` — `CanvasApp` state and mouse/scroll/keyboard/clipboard handling.
+- `src/geometry.rs` — `Vec2`, `Rect` (including adaptive `corner_radius`), `Viewport` (`screen_to_world`, `world_to_screen`, `zoom_at`, `fit_rect`, `lerp`).
+- `src/scene.rs` — `Scene`, `Element`, `ElementKind`, `Style`, `StrokeStyle`, `FillStyle`, `FontFamily`, `Tool`, `History`, grouping, alignment, and slide helpers.
+- `src/hit_test.rs` — Shape hit testing (rect, diamond, ellipse, freehand, arrow, text, frame), resize handles, marquee selection, and smart snap guides.
+- `src/io.rs` — Atomic JSON save/load, diagram library listing, persistent `AppSettings`, clipboard envelope, and full-fidelity SVG export / copy-as-SVG.
+- `src/icons.rs` — Pure GPUI vector icon set (zero external image assets).
+- `src/render.rs` — GPUI `canvas()` painting (adaptive dot grid, clean & sketch shapes, hachure/cross-hatch/solid fills, dash/dot strokes, opacity, Catmull-Rom ellipses, rounded rects, diamonds, bidirectional arrows, Excalifont text, frames, snap guides, eraser trail).
+- `src/ui.rs` — Floating Excalidraw/tldraw chrome (menu popover, icon toolbar, contextual inspector, paired bottom-left controls, presentation HUD, shortcuts modal).
+- `src/app.rs` — `CanvasApp` state, input handling, animated camera, clipboard, and tools.
+- `assets/fonts/Excalifont-Regular.ttf` — Official Excalidraw Excalifont (SIL OFL 1.1).

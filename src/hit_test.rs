@@ -159,12 +159,106 @@ pub fn hit_test_element(el: &Element, p: Vec2, tolerance: f32) -> bool {
     let tol = tolerance.max(el.style.stroke_width * 0.5 + 4.0);
     match &el.kind {
         ElementKind::Rect { rect } => hit_test_rect(*rect, p, el.style.filled, tol),
+        ElementKind::Diamond { rect } => hit_test_diamond(*rect, p, el.style.filled, tol),
         ElementKind::Ellipse { rect } => hit_test_ellipse(*rect, p, el.style.filled, tol),
         ElementKind::Freehand { points } => hit_test_polyline(points, p, tol),
         ElementKind::Arrow { start, end, .. } => dist_to_segment(p, *start, *end) <= tol,
         ElementKind::Text { .. } => el.bounds().expand(6.0).contains(p),
         ElementKind::Frame { rect, title } => hit_test_frame(*rect, title, p, tol),
     }
+}
+
+fn hit_test_diamond(rect: Rect, p: Vec2, filled: bool, tol: f32) -> bool {
+    let r = rect.normalized();
+    let cx = r.x + r.w * 0.5;
+    let cy = r.y + r.h * 0.5;
+    let rx = (r.w * 0.5).max(1.0);
+    let ry = (r.h * 0.5).max(1.0);
+    if filled && ((p.x - cx).abs() / rx + (p.y - cy).abs() / ry) <= 1.0 + tol / rx.min(ry) {
+        return true;
+    }
+    let top = Vec2::new(cx, r.top());
+    let right = Vec2::new(r.right(), cy);
+    let bottom = Vec2::new(cx, r.bottom());
+    let left = Vec2::new(r.left(), cy);
+    dist_to_segment(p, top, right) <= tol
+        || dist_to_segment(p, right, bottom) <= tol
+        || dist_to_segment(p, bottom, left) <= tol
+        || dist_to_segment(p, left, top) <= tol
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapGuide {
+    pub vertical: bool,
+    pub pos: f32,
+}
+
+/// Computes snapping adjustment delta and visual guide lines when moving `moving` near other elements.
+pub fn compute_snap(
+    scene: &Scene,
+    moving_ids: &[u64],
+    moving_bounds: Rect,
+    threshold: f32,
+) -> (Vec2, Vec<SnapGuide>) {
+    let mb = moving_bounds.normalized();
+    let m_xs = [mb.left(), mb.center().x, mb.right()];
+    let m_ys = [mb.top(), mb.center().y, mb.bottom()];
+
+    let mut best_dx: Option<(f32, f32)> = None; // (abs_dist, signed_delta_and_guide_pos)
+    let mut best_x_pos = 0.0_f32;
+    let mut best_dy: Option<(f32, f32)> = None;
+    let mut best_y_pos = 0.0_f32;
+
+    for el in &scene.elements {
+        if moving_ids.contains(&el.id) || matches!(el.kind, ElementKind::Frame { .. }) {
+            continue;
+        }
+        let b = el.bounds();
+        let xs = [b.left(), b.center().x, b.right()];
+        let ys = [b.top(), b.center().y, b.bottom()];
+
+        for &mx in &m_xs {
+            for &tx in &xs {
+                let d = tx - mx;
+                let ad = d.abs();
+                if ad <= threshold && best_dx.is_none_or(|(prev, _)| ad < prev) {
+                    best_dx = Some((ad, d));
+                    best_x_pos = tx;
+                }
+            }
+        }
+        for &my in &m_ys {
+            for &ty in &ys {
+                let d = ty - my;
+                let ad = d.abs();
+                if ad <= threshold && best_dy.is_none_or(|(prev, _)| ad < prev) {
+                    best_dy = Some((ad, d));
+                    best_y_pos = ty;
+                }
+            }
+        }
+    }
+
+    let mut guides = Vec::new();
+    let dx = if let Some((_, d)) = best_dx {
+        guides.push(SnapGuide {
+            vertical: true,
+            pos: best_x_pos,
+        });
+        d
+    } else {
+        0.0
+    };
+    let dy = if let Some((_, d)) = best_dy {
+        guides.push(SnapGuide {
+            vertical: false,
+            pos: best_y_pos,
+        });
+        d
+    } else {
+        0.0
+    };
+    (Vec2::new(dx, dy), guides)
 }
 
 fn hit_test_frame(rect: Rect, title: &str, p: Vec2, tol: f32) -> bool {
@@ -244,6 +338,8 @@ mod tests {
                 filled,
                 ..Default::default()
             },
+            group_id: None,
+            locked: false,
         }
     }
 
@@ -270,6 +366,8 @@ mod tests {
                 },
             },
             style: Style::default(),
+            group_id: None,
+            locked: false,
         };
         assert!(hit_test_element(&el, Vec2::new(100.0, 30.0), 6.0));
         assert!(!hit_test_element(&el, Vec2::new(50.0, 30.0), 6.0));
@@ -321,6 +419,8 @@ mod tests {
                 points: vec![Vec2::new(0.0, 0.0), Vec2::new(50.0, 0.0), Vec2::new(50.0, 50.0)],
             },
             style: Style::default(),
+            group_id: None,
+            locked: false,
         };
         assert!(hit_test_element(&free, Vec2::new(52.0, 25.0), 6.0));
         assert!(!hit_test_element(&free, Vec2::new(10.0, 40.0), 6.0));
@@ -330,9 +430,12 @@ mod tests {
             kind: ElementKind::Arrow {
                 start: Vec2::new(0.0, 0.0),
                 end: Vec2::new(100.0, 100.0),
+                arrow_start: false,
                 arrowhead: true,
             },
             style: Style::default(),
+            group_id: None,
+            locked: false,
         };
         assert!(hit_test_element(&arrow, Vec2::new(50.0, 52.0), 6.0));
         assert!(!hit_test_element(&arrow, Vec2::new(90.0, 10.0), 6.0));
@@ -376,5 +479,39 @@ mod tests {
             },
         );
         assert_eq!(hits, vec![id]);
+    }
+
+    #[test]
+    fn diamond_hit_and_snap_guides() {
+        let mut scene = Scene::default();
+        let d = scene.push_element(
+            ElementKind::Diamond {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 100.0,
+                    h: 100.0,
+                },
+            },
+            Style::default(),
+        );
+        let el = scene.find(d).unwrap();
+        assert!(hit_test_element(el, Vec2::new(75.0, 25.0), 6.0));
+        assert!(!hit_test_element(el, Vec2::new(5.0, 5.0), 6.0));
+
+        let (delta, guides) = compute_snap(
+            &scene,
+            &[999],
+            Rect {
+                x: 104.0,
+                y: 0.0,
+                w: 50.0,
+                h: 50.0,
+            },
+            6.0,
+        );
+        assert_eq!(delta.x, -4.0);
+        assert_eq!(delta.y, 0.0);
+        assert!(!guides.is_empty());
     }
 }

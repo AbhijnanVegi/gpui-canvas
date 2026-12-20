@@ -9,26 +9,94 @@ pub const TEXT_LINE_HEIGHT: f32 = 26.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
+    Hand,
     Select,
     Rect,
+    Diamond,
     Ellipse,
-    Freehand,
     Arrow,
+    Freehand,
     Text,
     Frame,
+    Eraser,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 7] = [
+    pub const ALL: [Tool; 10] = [
+        Tool::Hand,
         Tool::Select,
         Tool::Rect,
+        Tool::Diamond,
         Tool::Ellipse,
-        Tool::Freehand,
         Tool::Arrow,
+        Tool::Freehand,
         Tool::Text,
         Tool::Frame,
+        Tool::Eraser,
+    ];
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Tool::Hand => "H",
+            Tool::Select => "1",
+            Tool::Rect => "2",
+            Tool::Diamond => "3",
+            Tool::Ellipse => "4",
+            Tool::Arrow => "5",
+            Tool::Freehand => "6",
+            Tool::Text => "7",
+            Tool::Frame => "8",
+            Tool::Eraser => "9",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+impl StrokeStyle {
+    pub const ALL: [StrokeStyle; 3] = [
+        StrokeStyle::Solid,
+        StrokeStyle::Dashed,
+        StrokeStyle::Dotted,
     ];
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillStyle {
+    #[default]
+    Hachure,
+    Solid,
+    CrossHatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignOp {
+    #[default]
+    Left,
+    CenterX,
+    Right,
+    Top,
+    CenterY,
+    Bottom,
+}
+
+pub const FONT_SIZES: [(f32, &str); 4] = [
+    (16.0, "S"),
+    (20.0, "M"),
+    (28.0, "L"),
+    (36.0, "XL"),
+];
+
+pub const OPACITY_PRESETS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,17 +155,33 @@ pub const STROKE_WIDTHS: [(f32, &str); 3] = [(1.75, "Thin"), (3.0, "Bold"), (5.0
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Style {
-    /// Hex color string like `#e6e9f0`.
+    /// Hex color string like `#1e1e1e`.
     pub stroke_color: String,
     pub stroke_width: f32,
-    /// When true, closed shapes (Rect/Ellipse) get a translucent tint of `stroke_color`.
+    /// When true, closed shapes (Rect/Diamond/Ellipse) get a fill using `fill_style`.
     pub filled: bool,
+    /// Excalidraw-inspired fill pattern when `filled` is true.
+    #[serde(default)]
+    pub fill_style: FillStyle,
+    /// Solid, dashed, or dotted stroke style.
+    #[serde(default)]
+    pub stroke_style: StrokeStyle,
     /// Excalidraw-inspired deterministic hand-drawn wobble for shapes and arrows.
     #[serde(default)]
     pub rough: bool,
+    /// Rounded corners for rectangles and diamonds.
+    #[serde(default = "default_true")]
+    pub rounded: bool,
+    /// Element opacity in [0.1, 1.0].
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
     /// Font family used for text labels (defaults to Excalifont).
     #[serde(default)]
     pub font_family: FontFamily,
+}
+
+fn default_opacity() -> f32 {
+    1.0
 }
 
 impl Default for Style {
@@ -106,7 +190,11 @@ impl Default for Style {
             stroke_color: format_hex(PALETTE[0].rgb),
             stroke_width: STROKE_WIDTHS[0].0,
             filled: false,
+            fill_style: FillStyle::Hachure,
+            stroke_style: StrokeStyle::Solid,
             rough: true,
+            rounded: true,
+            opacity: 1.0,
             font_family: FontFamily::Hand,
         }
     }
@@ -127,6 +215,9 @@ pub enum ElementKind {
     Rect {
         rect: Rect,
     },
+    Diamond {
+        rect: Rect,
+    },
     Ellipse {
         rect: Rect,
     },
@@ -136,6 +227,8 @@ pub enum ElementKind {
     Arrow {
         start: Vec2,
         end: Vec2,
+        #[serde(default)]
+        arrow_start: bool,
         #[serde(default = "default_true")]
         arrowhead: bool,
     },
@@ -165,12 +258,19 @@ pub struct Element {
     pub id: u64,
     pub kind: ElementKind,
     pub style: Style,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<u64>,
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl Element {
     pub fn translate(&mut self, delta: Vec2) {
         match &mut self.kind {
-            ElementKind::Rect { rect } | ElementKind::Ellipse { rect } => {
+            ElementKind::Rect { rect }
+            | ElementKind::Diamond { rect }
+            | ElementKind::Ellipse { rect }
+            | ElementKind::Frame { rect, .. } => {
                 rect.x += delta.x;
                 rect.y += delta.y;
             }
@@ -190,10 +290,6 @@ impl Element {
                 position.x += delta.x;
                 position.y += delta.y;
             }
-            ElementKind::Frame { rect, .. } => {
-                rect.x += delta.x;
-                rect.y += delta.y;
-            }
         }
     }
 
@@ -202,6 +298,7 @@ impl Element {
         let new = new_bounds.normalized();
         match (&mut self.kind, &original.kind) {
             (ElementKind::Rect { rect }, _)
+            | (ElementKind::Diamond { rect }, _)
             | (ElementKind::Ellipse { rect }, _)
             | (ElementKind::Frame { rect, .. }, _) => {
                 *rect = new;
@@ -250,6 +347,7 @@ impl Element {
     pub fn bounds(&self) -> Rect {
         match &self.kind {
             ElementKind::Rect { rect }
+            | ElementKind::Diamond { rect }
             | ElementKind::Ellipse { rect }
             | ElementKind::Frame { rect, .. } => rect.normalized(),
             ElementKind::Freehand { points } => {
@@ -336,9 +434,14 @@ impl Scene {
         id
     }
 
-    /// Ensures `next_id` is strictly greater than any existing element id after loading.
+    /// Ensures `next_id` is strictly greater than any existing element or group id after loading.
     pub fn repair_next_id(&mut self) {
-        let max_id = self.elements.iter().map(|e| e.id).max().unwrap_or(0);
+        let max_id = self
+            .elements
+            .iter()
+            .flat_map(|e| std::iter::once(e.id).chain(e.group_id))
+            .max()
+            .unwrap_or(0);
         if self.next_id <= max_id {
             self.next_id = max_id + 1;
         }
@@ -346,8 +449,101 @@ impl Scene {
 
     pub fn push_element(&mut self, kind: ElementKind, style: Style) -> u64 {
         let id = self.alloc_id();
-        self.elements.push(Element { id, kind, style });
+        self.elements.push(Element {
+            id,
+            kind,
+            style,
+            group_id: None,
+            locked: false,
+        });
         id
+    }
+
+    pub fn expand_with_groups(&self, ids: &[u64]) -> Vec<u64> {
+        let mut out = ids.to_vec();
+        let groups: Vec<u64> = self
+            .elements
+            .iter()
+            .filter(|e| ids.contains(&e.id))
+            .filter_map(|e| e.group_id)
+            .collect();
+        if groups.is_empty() {
+            return out;
+        }
+        for el in &self.elements {
+            if el.group_id.is_some_and(|g| groups.contains(&g)) && !out.contains(&el.id) {
+                out.push(el.id);
+            }
+        }
+        out
+    }
+
+    pub fn group_elements(&mut self, ids: &[u64]) -> Option<u64> {
+        if ids.len() < 2 {
+            return None;
+        }
+        let gid = self.alloc_id();
+        for el in &mut self.elements {
+            if ids.contains(&el.id) {
+                el.group_id = Some(gid);
+            }
+        }
+        Some(gid)
+    }
+
+    pub fn ungroup_elements(&mut self, ids: &[u64]) -> bool {
+        let mut changed = false;
+        for el in &mut self.elements {
+            if ids.contains(&el.id) && el.group_id.take().is_some() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn align_elements(&mut self, ids: &[u64], op: AlignOp) -> bool {
+        let targets: Vec<Rect> = self
+            .elements
+            .iter()
+            .filter(|e| ids.contains(&e.id) && !e.locked)
+            .map(|e| e.bounds())
+            .collect();
+        if targets.len() < 2 {
+            return false;
+        }
+        let union = targets[1..]
+            .iter()
+            .fold(targets[0], |acc, r| acc.union(*r));
+        let mut changed = false;
+        for el in &mut self.elements {
+            if !ids.contains(&el.id) || el.locked {
+                continue;
+            }
+            let b = el.bounds();
+            let delta = match op {
+                AlignOp::Left => Vec2::new(union.left() - b.left(), 0.0),
+                AlignOp::CenterX => Vec2::new(union.center().x - b.center().x, 0.0),
+                AlignOp::Right => Vec2::new(union.right() - b.right(), 0.0),
+                AlignOp::Top => Vec2::new(0.0, union.top() - b.top()),
+                AlignOp::CenterY => Vec2::new(0.0, union.center().y - b.center().y),
+                AlignOp::Bottom => Vec2::new(0.0, union.bottom() - b.bottom()),
+            };
+            if delta.length() > 1e-3 {
+                el.translate(delta);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn selection_bounds(&self, ids: &[u64]) -> Option<Rect> {
+        let mut iter = self
+            .elements
+            .iter()
+            .filter(|e| ids.contains(&e.id))
+            .map(|e| e.bounds());
+        let first = iter.next()?;
+        Some(iter.fold(first, |acc, r| acc.union(r)))
     }
 
     pub fn find(&self, id: u64) -> Option<&Element> {
@@ -504,6 +700,8 @@ mod tests {
                         },
                     },
                     style: Style::default(),
+                    group_id: None,
+                    locked: false,
                 })
                 .collect::<Vec<_>>()
         };
@@ -535,9 +733,12 @@ mod tests {
             kind: ElementKind::Arrow {
                 start: Vec2::new(10.0, 20.0),
                 end: Vec2::new(50.0, 60.0),
+                arrow_start: false,
                 arrowhead: true,
             },
             style: Style::default(),
+            group_id: None,
+            locked: false,
         };
         el.translate(Vec2::new(5.0, -10.0));
         let b = el.bounds();
@@ -635,5 +836,41 @@ mod tests {
         assert_eq!(slides[0].2, "Intro");
         assert_eq!(slides[1].0, s2);
         assert_eq!(slides[1].2, "Demo");
+    }
+
+    #[test]
+    fn group_and_align_elements() {
+        let mut scene = Scene::default();
+        let a = scene.push_element(
+            ElementKind::Rect {
+                rect: Rect {
+                    x: 10.0,
+                    y: 0.0,
+                    w: 50.0,
+                    h: 50.0,
+                },
+            },
+            Style::default(),
+        );
+        let b = scene.push_element(
+            ElementKind::Diamond {
+                rect: Rect {
+                    x: 120.0,
+                    y: 80.0,
+                    w: 60.0,
+                    h: 60.0,
+                },
+            },
+            Style::default(),
+        );
+        let gid = scene.group_elements(&[a, b]).expect("group");
+        assert_eq!(scene.expand_with_groups(&[a]).len(), 2);
+        assert_eq!(scene.find(b).unwrap().group_id, Some(gid));
+
+        assert!(scene.align_elements(&[a, b], AlignOp::Left));
+        assert_eq!(scene.find(b).unwrap().bounds().left(), 10.0);
+
+        assert!(scene.ungroup_elements(&[a, b]));
+        assert_eq!(scene.expand_with_groups(&[a]), vec![a]);
     }
 }

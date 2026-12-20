@@ -6,7 +6,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::Vec2;
-use crate::scene::{Element, ElementKind, SCENE_VERSION, Scene, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT};
+use crate::scene::{
+    Element, ElementKind, FillStyle, SCENE_VERSION, Scene, StrokeStyle, TEXT_FONT_SIZE,
+    TEXT_LINE_HEIGHT,
+};
 
 pub const CLIPBOARD_KIND: &str = "gpui-canvas/elements";
 
@@ -43,10 +46,25 @@ pub fn diagrams_dir() -> PathBuf {
     base.join("gpui-canvas")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub dark_mode: bool,
+    #[serde(default = "default_show_grid")]
+    pub show_grid: bool,
+}
+
+fn default_show_grid() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            dark_mode: false,
+            show_grid: true,
+        }
+    }
 }
 
 pub fn settings_path() -> PathBuf {
@@ -191,7 +209,17 @@ pub fn export_svg_to_file(scene: &Scene, path: &Path, bg_hex: &str) -> Result<()
     Ok(())
 }
 
+pub fn export_elements_svg(elements: &[Element], bg_hex: Option<&str>) -> String {
+    let mut temp = Scene::default();
+    temp.elements = elements.to_vec();
+    export_svg_inner(&temp, bg_hex)
+}
+
 pub fn export_svg(scene: &Scene, bg_hex: &str) -> String {
+    export_svg_inner(scene, Some(bg_hex))
+}
+
+fn export_svg_inner(scene: &Scene, bg_hex: Option<&str>) -> String {
     let padding = 40.0;
     let view_box = match scene.content_bounds() {
         Some(b) => b.expand(padding),
@@ -214,15 +242,16 @@ pub fn export_svg(scene: &Scene, bg_hex: &str) -> String {
         h = h,
     ));
     out.push('\n');
-    out.push_str(&format!(
-        r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" fill="{bg}"/>"#,
-        x = view_box.x,
-        y = view_box.y,
-        w = w,
-        h = h,
-        bg = bg_hex,
-    ));
-    out.push('\n');
+    if let Some(bg) = bg_hex {
+        out.push_str(&format!(
+            r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" fill="{bg}"/>"#,
+            x = view_box.x,
+            y = view_box.y,
+            w = w,
+            h = h,
+        ));
+        out.push('\n');
+    }
 
     for el in &scene.elements {
         write_element_svg(&mut out, el);
@@ -232,12 +261,34 @@ pub fn export_svg(scene: &Scene, bg_hex: &str) -> String {
     out
 }
 
+fn svg_dash_attr(style: StrokeStyle, sw: f32) -> String {
+    match style {
+        StrokeStyle::Solid => String::new(),
+        StrokeStyle::Dashed => format!(r#" stroke-dasharray="{:.1} {:.1}""#, sw * 4.0, sw * 2.5),
+        StrokeStyle::Dotted => format!(r#" stroke-dasharray="{:.1} {:.1}""#, sw * 0.6, sw * 2.2),
+    }
+}
+
 fn write_element_svg(out: &mut String, el: &Element) {
     let stroke = &el.style.stroke_color;
     let sw = el.style.stroke_width;
-    let fill = if el.style.filled { stroke.as_str() } else { "none" };
+    let opacity = el.style.opacity.clamp(0.1, 1.0);
+    let op_attr = if opacity < 0.999 {
+        format!(r#" opacity="{opacity:.2}""#)
+    } else {
+        String::new()
+    };
+    let dash_attr = svg_dash_attr(el.style.stroke_style, sw);
+    let fill = if el.style.filled {
+        stroke.as_str()
+    } else {
+        "none"
+    };
     let fill_opacity = if el.style.filled {
-        r#" fill-opacity="0.2""#
+        match el.style.fill_style {
+            FillStyle::Solid => r#" fill-opacity="0.32""#,
+            FillStyle::Hachure | FillStyle::CrossHatch => r#" fill-opacity="0.2""#,
+        }
     } else {
         ""
     };
@@ -245,10 +296,27 @@ fn write_element_svg(out: &mut String, el: &Element) {
     match &el.kind {
         ElementKind::Rect { rect } => {
             let r = rect.normalized();
-            let rad = r.corner_radius();
+            let rad = if el.style.rounded {
+                r.corner_radius()
+            } else {
+                0.0
+            };
             out.push_str(&format!(
-                r#"  <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rad:.1}" ry="{rad:.1}" fill="{fill}"{fill_opacity} stroke="{stroke}" stroke-width="{sw:.1}"/>"#,
+                r#"  <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rad:.1}" ry="{rad:.1}" fill="{fill}"{fill_opacity} stroke="{stroke}" stroke-width="{sw:.1}"{dash_attr}{op_attr}/>"#,
                 r.x, r.y, r.w, r.h,
+            ));
+            out.push('\n');
+        }
+        ElementKind::Diamond { rect } => {
+            let r = rect.normalized();
+            let cx = r.x + r.w * 0.5;
+            let cy = r.y + r.h * 0.5;
+            out.push_str(&format!(
+                r#"  <polygon points="{cx:.1},{:.1} {:.1},{cy:.1} {cx:.1},{:.1} {:.1},{cy:.1}" fill="{fill}"{fill_opacity} stroke="{stroke}" stroke-width="{sw:.1}" stroke-linejoin="round"{dash_attr}{op_attr}/>"#,
+                r.top(),
+                r.right(),
+                r.bottom(),
+                r.left(),
             ));
             out.push('\n');
         }
@@ -259,7 +327,7 @@ fn write_element_svg(out: &mut String, el: &Element) {
             let rx = r.w * 0.5;
             let ry = r.h * 0.5;
             out.push_str(&format!(
-                r#"  <ellipse cx="{cx:.1}" cy="{cy:.1}" rx="{rx:.1}" ry="{ry:.1}" fill="{fill}"{fill_opacity} stroke="{stroke}" stroke-width="{sw:.1}"/>"#,
+                r#"  <ellipse cx="{cx:.1}" cy="{cy:.1}" rx="{rx:.1}" ry="{ry:.1}" fill="{fill}"{fill_opacity} stroke="{stroke}" stroke-width="{sw:.1}"{dash_attr}{op_attr}/>"#,
             ));
             out.push('\n');
         }
@@ -285,23 +353,31 @@ fn write_element_svg(out: &mut String, el: &Element) {
                 d
             };
             out.push_str(&format!(
-                r#"  <path d="{d}" fill="none" stroke="{stroke}" stroke-width="{sw:.1}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+                r#"  <path d="{d}" fill="none" stroke="{stroke}" stroke-width="{sw:.1}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}{op_attr}/>"#,
             ));
             out.push('\n');
         }
         ElementKind::Arrow {
             start,
             end,
+            arrow_start,
             arrowhead,
         } => {
             out.push_str(&format!(
-                r#"  <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{stroke}" stroke-width="{sw:.1}" stroke-linecap="round"/>"#,
+                r#"  <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{stroke}" stroke-width="{sw:.1}" stroke-linecap="round"{dash_attr}{op_attr}/>"#,
                 start.x, start.y, end.x, end.y,
             ));
             out.push('\n');
+            if *arrow_start && let Some((p1, p2)) = arrowhead_points(*end, *start, sw) {
+                out.push_str(&format!(
+                    r#"  <polyline points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="none" stroke="{stroke}" stroke-width="{sw:.1}" stroke-linecap="round" stroke-linejoin="round"{op_attr}/>"#,
+                    p1.x, p1.y, start.x, start.y, p2.x, p2.y,
+                ));
+                out.push('\n');
+            }
             if *arrowhead && let Some((p1, p2)) = arrowhead_points(*start, *end, sw) {
                 out.push_str(&format!(
-                    r#"  <polyline points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="none" stroke="{stroke}" stroke-width="{sw:.1}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+                    r#"  <polyline points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="none" stroke="{stroke}" stroke-width="{sw:.1}" stroke-linecap="round" stroke-linejoin="round"{op_attr}/>"#,
                     p1.x, p1.y, end.x, end.y, p2.x, p2.y,
                 ));
                 out.push('\n');
@@ -315,7 +391,7 @@ fn write_element_svg(out: &mut String, el: &Element) {
             let line_h = font_size * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE);
             let family = el.style.font_family.svg_family();
             out.push_str(&format!(
-                r#"  <text x="{:.1}" y="{:.1}" fill="{stroke}" font-family="{family}" font-size="{font_size:.1}">"#,
+                r#"  <text x="{:.1}" y="{:.1}" fill="{stroke}" font-family="{family}" font-size="{font_size:.1}"{op_attr}>"#,
                 position.x,
                 position.y + *font_size,
             ));
@@ -412,7 +488,11 @@ mod tests {
                 stroke_color: "#60a5fa".into(),
                 stroke_width: 3.5,
                 filled: true,
+                fill_style: FillStyle::Hachure,
+                stroke_style: StrokeStyle::Solid,
                 rough: false,
+                rounded: true,
+                opacity: 1.0,
                 font_family: crate::scene::FontFamily::Hand,
             },
         );
@@ -450,7 +530,11 @@ mod tests {
                 stroke_color: "#34d399".into(),
                 stroke_width: 2.0,
                 filled: true,
+                fill_style: FillStyle::Solid,
+                stroke_style: StrokeStyle::Dashed,
                 rough: false,
+                rounded: true,
+                opacity: 1.0,
                 font_family: crate::scene::FontFamily::Hand,
             },
         );
@@ -469,6 +553,7 @@ mod tests {
             ElementKind::Arrow {
                 start: Vec2::new(100.0, 25.0),
                 end: Vec2::new(120.0, 30.0),
+                arrow_start: false,
                 arrowhead: true,
             },
             Style::default(),
@@ -490,7 +575,8 @@ mod tests {
         assert!(svg.contains("<polyline "));
         assert!(svg.contains("A &amp; B &lt;C&gt;"));
         assert!(svg.contains("<tspan "));
-        assert!(svg.contains("fill-opacity=\"0.2\""));
+        assert!(svg.contains("fill-opacity=\"0.32\""));
+        assert!(svg.contains("stroke-dasharray="));
         assert!(svg.trim_end().ends_with("</svg>"));
     }
 
@@ -513,6 +599,8 @@ mod tests {
                 },
             },
             style: Style::default(),
+            group_id: None,
+            locked: false,
         };
         let encoded = serialize_clipboard_elements(&[el.clone()]).expect("encode");
         assert_eq!(parse_clipboard_elements(&encoded), Some(vec![el]));
@@ -556,7 +644,10 @@ mod tests {
 
     #[test]
     fn settings_json_roundtrip() {
-        let s = AppSettings { dark_mode: true };
+        let s = AppSettings {
+            dark_mode: true,
+            show_grid: false,
+        };
         let encoded = serde_json::to_string(&s).expect("encode");
         let decoded: AppSettings = serde_json::from_str(&encoded).expect("decode");
         assert_eq!(decoded, s);

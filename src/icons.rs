@@ -32,6 +32,16 @@ pub enum Icon {
     LineArrow,
     BgNone,
     BgFill,
+    BgCross,
+    BgSolid,
+    StrokeDash,
+    StrokeDot,
+    EdgeSharp,
+    EdgeRound,
+    Grid,
+    Group,
+    Ungroup,
+    Help,
     Minus,
     Plus,
     Play,
@@ -62,6 +72,24 @@ pub fn icon(kind: Icon, px_size: f32, color: Hsla) -> impl IntoElement {
                 let sw = (px_size / 11.5).clamp(1.2, 2.2);
 
                 match kind {
+                    Icon::Tool(Tool::Hand) => {
+                        let mut b = stroke(sw);
+                        b.move_to(pt(0.28, 0.56));
+                        b.line_to(pt(0.28, 0.30));
+                        b.move_to(pt(0.44, 0.50));
+                        b.line_to(pt(0.44, 0.16));
+                        b.move_to(pt(0.60, 0.50));
+                        b.line_to(pt(0.60, 0.20));
+                        b.move_to(pt(0.74, 0.54));
+                        b.line_to(pt(0.74, 0.34));
+                        b.move_to(pt(0.16, 0.48));
+                        b.line_to(pt(0.30, 0.72));
+                        b.curve_to(pt(0.72, 0.72), pt(0.50, 0.90));
+                        b.line_to(pt(0.76, 0.52));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
                     Icon::Tool(Tool::Select) => {
                         let mut b = stroke(sw);
                         b.move_to(pt(0.22, 0.14));
@@ -85,6 +113,33 @@ pub fn icon(kind: Icon, px_size: f32, color: Hsla) -> impl IntoElement {
                             color,
                             Default::default(),
                         ));
+                    }
+                    Icon::Tool(Tool::Diamond) => {
+                        let mut b = stroke(sw);
+                        b.move_to(pt(0.50, 0.14));
+                        b.line_to(pt(0.86, 0.50));
+                        b.line_to(pt(0.50, 0.86));
+                        b.line_to(pt(0.14, 0.50));
+                        b.close();
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::Tool(Tool::Eraser) => {
+                        let mut b = stroke(sw);
+                        b.move_to(pt(0.18, 0.62));
+                        b.line_to(pt(0.56, 0.24));
+                        b.line_to(pt(0.82, 0.50));
+                        b.line_to(pt(0.52, 0.80));
+                        b.line_to(pt(0.28, 0.80));
+                        b.close();
+                        b.move_to(pt(0.42, 0.38));
+                        b.line_to(pt(0.68, 0.64));
+                        b.move_to(pt(0.24, 0.84));
+                        b.line_to(pt(0.86, 0.84));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
                     }
                     Icon::Tool(Tool::Ellipse) => {
                         let cx = x + w * 0.5;
@@ -508,6 +563,138 @@ pub fn icon(kind: Icon, px_size: f32, color: Hsla) -> impl IntoElement {
                         if let Ok(p) = b.build() {
                             window.paint_path(p, color);
                         }
+                    }
+                    Icon::BgCross => {
+                        let mut b = stroke(sw * 0.78);
+                        b.move_to(pt(0.20, 0.80));
+                        b.line_to(pt(0.80, 0.20));
+                        b.move_to(pt(0.20, 0.20));
+                        b.line_to(pt(0.80, 0.80));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::BgSolid => {
+                        window.paint_quad(quad(
+                            Bounds::new(pt(0.20, 0.20), size(px(w * 0.60), px(h * 0.60))),
+                            px(3.0),
+                            color,
+                            px(0.0),
+                            gpui::transparent_black(),
+                            Default::default(),
+                        ));
+                    }
+                    Icon::StrokeDash => {
+                        let mut b = stroke(1.8);
+                        b.move_to(pt(0.12, 0.50));
+                        b.line_to(pt(0.32, 0.50));
+                        b.move_to(pt(0.42, 0.50));
+                        b.line_to(pt(0.62, 0.50));
+                        b.move_to(pt(0.72, 0.50));
+                        b.line_to(pt(0.90, 0.50));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::StrokeDot => {
+                        for fx in [0.20, 0.40, 0.60, 0.80] {
+                            window.paint_quad(quad(
+                                Bounds::new(pt(fx - 0.06, 0.44), size(px(w * 0.12), px(h * 0.12))),
+                                px(w * 0.06),
+                                color,
+                                px(0.0),
+                                gpui::transparent_black(),
+                                Default::default(),
+                            ));
+                        }
+                    }
+                    Icon::EdgeSharp => {
+                        let mut b = stroke(sw);
+                        b.move_to(pt(0.20, 0.80));
+                        b.line_to(pt(0.20, 0.24));
+                        b.line_to(pt(0.80, 0.24));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::EdgeRound => {
+                        let mut b = stroke(sw);
+                        b.move_to(pt(0.20, 0.80));
+                        b.line_to(pt(0.20, 0.50));
+                        b.curve_to(pt(0.50, 0.24), pt(0.20, 0.24));
+                        b.line_to(pt(0.80, 0.24));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::Grid => {
+                        for fx in [0.26, 0.50, 0.74] {
+                            for fy in [0.26, 0.50, 0.74] {
+                                window.paint_quad(quad(
+                                    Bounds::new(pt(fx - 0.05, fy - 0.05), size(px(w * 0.10), px(h * 0.10))),
+                                    px(w * 0.05),
+                                    color,
+                                    px(0.0),
+                                    gpui::transparent_black(),
+                                    Default::default(),
+                                ));
+                            }
+                        }
+                    }
+                    Icon::Group => {
+                        window.paint_quad(quad(
+                            Bounds::new(pt(0.16, 0.16), size(px(w * 0.42), px(h * 0.42))),
+                            px(2.0),
+                            gpui::transparent_black(),
+                            px(sw * 0.85),
+                            color,
+                            Default::default(),
+                        ));
+                        window.paint_quad(quad(
+                            Bounds::new(pt(0.42, 0.42), size(px(w * 0.42), px(h * 0.42))),
+                            px(2.0),
+                            gpui::transparent_black(),
+                            px(sw * 0.85),
+                            color,
+                            Default::default(),
+                        ));
+                    }
+                    Icon::Ungroup => {
+                        window.paint_quad(quad(
+                            Bounds::new(pt(0.14, 0.14), size(px(w * 0.34), px(h * 0.34))),
+                            px(2.0),
+                            gpui::transparent_black(),
+                            px(sw * 0.85),
+                            color,
+                            Default::default(),
+                        ));
+                        window.paint_quad(quad(
+                            Bounds::new(pt(0.52, 0.52), size(px(w * 0.34), px(h * 0.34))),
+                            px(2.0),
+                            gpui::transparent_black(),
+                            px(sw * 0.85),
+                            color,
+                            Default::default(),
+                        ));
+                    }
+                    Icon::Help => {
+                        let mut b = stroke(sw);
+                        b.move_to(pt(0.32, 0.32));
+                        b.curve_to(pt(0.50, 0.16), pt(0.32, 0.16));
+                        b.curve_to(pt(0.68, 0.34), pt(0.68, 0.16));
+                        b.curve_to(pt(0.50, 0.56), pt(0.68, 0.48));
+                        b.line_to(pt(0.50, 0.64));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                        window.paint_quad(quad(
+                            Bounds::new(pt(0.44, 0.74), size(px(w * 0.12), px(h * 0.12))),
+                            px(w * 0.06),
+                            color,
+                            px(0.0),
+                            gpui::transparent_black(),
+                            Default::default(),
+                        ));
                     }
                     Icon::Minus => {
                         let mut b = stroke(sw);

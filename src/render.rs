@@ -4,10 +4,11 @@ use gpui::{
 };
 
 use crate::geometry::{Rect, Vec2, Viewport};
-use crate::hit_test::handle_positions;
+use crate::hit_test::{SnapGuide, handle_positions};
 use crate::io::arrowhead_points;
 use crate::scene::{
-    Element, ElementKind, FontFamily, Style, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, parse_hex_rgb,
+    Element, ElementKind, FillStyle, FontFamily, StrokeStyle, Style, TEXT_FONT_SIZE,
+    TEXT_LINE_HEIGHT, parse_hex_rgb,
 };
 
 pub fn selection_pad_world(vp: Viewport) -> f32 {
@@ -111,10 +112,14 @@ pub struct RenderSnapshot {
     pub elements: Vec<Element>,
     pub selected_ids: Vec<u64>,
     pub hovered_id: Option<u64>,
+    pub erasing_ids: Vec<u64>,
+    pub eraser_trail: Vec<Vec2>,
+    pub snap_guides: Vec<SnapGuide>,
     pub marquee: Option<Rect>,
     pub draft: Option<Element>,
     pub active_text: Option<ActiveTextRender>,
     pub presenting: bool,
+    pub show_grid: bool,
     pub theme: CanvasTheme,
 }
 
@@ -128,7 +133,7 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
             // Background fill
             window.paint_quad(fill(bounds, theme.bg));
 
-            if !snapshot.presenting {
+            if !snapshot.presenting && snapshot.show_grid {
                 // Adaptive dot grid + subtle origin crosshair
                 paint_dot_grid(bounds, vp, &theme, window);
             }
@@ -139,7 +144,8 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
             if !snapshot.presenting {
                 for el in &snapshot.elements {
                     if matches!(el.kind, ElementKind::Frame { .. }) {
-                        paint_element(el, vp, &theme, window, cx);
+                        let fading = snapshot.erasing_ids.contains(&el.id);
+                        paint_element(el, vp, &theme, fading, window, cx);
                     }
                 }
             }
@@ -149,7 +155,8 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
                 if editing_id == Some(el.id) || matches!(el.kind, ElementKind::Frame { .. }) {
                     continue;
                 }
-                paint_element(el, vp, &theme, window, cx);
+                let fading = snapshot.erasing_ids.contains(&el.id);
+                paint_element(el, vp, &theme, fading, window, cx);
             }
 
             if snapshot.presenting {
@@ -167,11 +174,32 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
 
             // Draft shape/stroke preview
             if let Some(draft) = &snapshot.draft {
-                paint_element(draft, vp, &theme, window, cx);
+                paint_element(draft, vp, &theme, false, window, cx);
+            }
+
+            // Smart snapping guides during drag
+            if !snapshot.snap_guides.is_empty() {
+                paint_snap_guides(bounds, &snapshot.snap_guides, vp, window);
             }
 
             // Selection outlines + handles
             paint_selection(&snapshot.elements, &snapshot.selected_ids, editing_id, vp, &theme, window);
+
+            // Eraser trail
+            if snapshot.eraser_trail.len() >= 2 {
+                let mut builder = PathBuilder::stroke(px(10.0));
+                for (i, p) in snapshot.eraser_trail.iter().enumerate() {
+                    let s = vp.world_to_screen(*p);
+                    if i == 0 {
+                        builder.move_to(point(px(s.x), px(s.y)));
+                    } else {
+                        builder.line_to(point(px(s.x), px(s.y)));
+                    }
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, Hsla { a: 0.25, ..theme.text_muted });
+                }
+            }
 
             // Marquee drag box
             if let Some(m) = snapshot.marquee {
@@ -421,7 +449,7 @@ fn add_rough_rounded_rect(
     }
 }
 
-/// Subtle diagonal Excalidraw-style hachure lines clipped mathematically to `rect`.
+/// Subtle diagonal Excalidraw-style hachure (or cross-hatch) lines clipped to `rect`.
 fn paint_rect_hachure(
     rect: Rect,
     radius: f32,
@@ -429,6 +457,7 @@ fn paint_rect_hachure(
     color: Hsla,
     sw: f32,
     seed: u64,
+    cross_hatch: bool,
     window: &mut Window,
 ) {
     let r = rect.normalized();
@@ -453,7 +482,6 @@ fn paint_rect_hachure(
     let end_c = w + h - corner_skip;
     let mut idx = 0_u64;
     while c < end_c {
-        // Line x - left + y - top = c  =>  45° bottom-left to top-right
         let x1 = left + (c - h).max(0.0);
         let y1 = top + c.min(h);
         let x2 = left + c.min(w);
@@ -462,6 +490,14 @@ fn paint_rect_hachure(
         let e = Vec2::new(x2, y2);
         if s.distance(e) > 2.0 {
             add_rough_line(&mut builder, s, e, vp, seed.wrapping_add(idx * 19 + 300), 1.1);
+        }
+        if cross_hatch {
+            // Mirror across center for classic Excalidraw cross-hatch fill
+            let s2 = Vec2::new(left + (right - x1), y1);
+            let e2 = Vec2::new(left + (right - x2), y2);
+            if s2.distance(e2) > 2.0 {
+                add_rough_line(&mut builder, s2, e2, vp, seed.wrapping_add(idx * 23 + 700), 1.0);
+            }
         }
         c += spacing;
         idx += 1;
@@ -477,20 +513,58 @@ fn paint_rect_hachure(
     }
 }
 
+fn paint_snap_guides(
+    bounds: Bounds<Pixels>,
+    guides: &[SnapGuide],
+    vp: Viewport,
+    window: &mut Window,
+) {
+    let color: Hsla = rgb(0xe64980).alpha(0.75).into();
+    let left = f32::from(bounds.left());
+    let top = f32::from(bounds.top());
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    for g in guides {
+        if g.vertical {
+            let sx = vp.world_to_screen(Vec2::new(g.pos, 0.0)).x;
+            window.paint_quad(fill(
+                Bounds::new(point(px(sx - 0.5), px(top)), size(px(1.0), px(h))),
+                color,
+            ));
+        } else {
+            let sy = vp.world_to_screen(Vec2::new(0.0, g.pos)).y;
+            window.paint_quad(fill(
+                Bounds::new(point(px(left), px(sy - 0.5)), size(px(w), px(1.0))),
+                color,
+            ));
+        }
+    }
+}
+
 fn paint_element(
     el: &Element,
     vp: Viewport,
     theme: &CanvasTheme,
+    fading_erase: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let color = stroke_hsla(&el.style.stroke_color, theme);
+    let base = stroke_hsla(&el.style.stroke_color, theme);
+    let op = el.style.opacity.clamp(0.1, 1.0) * if fading_erase { 0.25 } else { 1.0 };
+    let color = Hsla {
+        a: base.a * op,
+        ..base
+    };
     let fill_color = Hsla {
-        a: color.a * if theme.dark { 0.22 } else { 0.16 },
+        a: color.a * match el.style.fill_style {
+            FillStyle::Solid => if theme.dark { 0.34 } else { 0.28 },
+            FillStyle::Hachure | FillStyle::CrossHatch => if theme.dark { 0.14 } else { 0.09 },
+        },
         ..color
     };
     let sw = (el.style.stroke_width * vp.zoom).max(1.0);
     let rough = el.style.rough;
+    let stroke_style = el.style.stroke_style;
     let seed = el.id.wrapping_add(17);
 
     match &el.kind {
@@ -499,28 +573,44 @@ fn paint_element(
             let tl = vp.world_to_screen(Vec2::new(r.x, r.y));
             let w = r.w * vp.zoom;
             let h = r.h * vp.zoom;
-            let world_rad = r.corner_radius();
+            let world_rad = if el.style.rounded {
+                r.corner_radius()
+            } else {
+                0.0
+            };
             let radius = world_rad * vp.zoom;
 
-            if rough && r.w > 2.0 && r.h > 2.0 {
-                if el.style.filled {
-                    window.paint_quad(quad(
-                        Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
-                        px(radius),
-                        Hsla {
-                            a: color.a * if theme.dark { 0.14 } else { 0.09 },
-                            ..color
-                        },
-                        px(0.0),
-                        gpui::transparent_black(),
-                        Default::default(),
-                    ));
-                    paint_rect_hachure(r, world_rad, vp, color, sw, seed, window);
+            if el.style.filled {
+                window.paint_quad(quad(
+                    Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
+                    px(radius),
+                    fill_color,
+                    px(0.0),
+                    gpui::transparent_black(),
+                    Default::default(),
+                ));
+                if el.style.fill_style != FillStyle::Solid {
+                    paint_rect_hachure(
+                        r,
+                        world_rad,
+                        vp,
+                        color,
+                        sw,
+                        seed,
+                        el.style.fill_style == FillStyle::CrossHatch,
+                        window,
+                    );
                 }
-                let amp = 2.1;
-                for pass in 0..2_u64 {
-                    let mut builder =
-                        stroke_builder(if pass == 0 { sw } else { (sw * 0.65).max(0.8) });
+            }
+
+            if (rough || stroke_style != StrokeStyle::Solid) && r.w > 2.0 && r.h > 2.0 {
+                let passes: u64 = if rough && stroke_style == StrokeStyle::Solid { 2 } else { 1 };
+                let amp = if rough { 2.1 } else { 0.0 };
+                for pass in 0..passes {
+                    let mut builder = stroke_builder_styled(
+                        if pass == 0 { sw } else { (sw * 0.65).max(0.8) },
+                        stroke_style,
+                    );
                     add_rough_rounded_rect(
                         &mut builder,
                         r,
@@ -533,10 +623,7 @@ fn paint_element(
                         let c = if pass == 0 {
                             color
                         } else {
-                            Hsla {
-                                a: color.a * 0.55,
-                                ..color
-                            }
+                            Hsla { a: color.a * 0.55, ..color }
                         };
                         window.paint_path(path, c);
                     }
@@ -545,15 +632,77 @@ fn paint_element(
                 window.paint_quad(quad(
                     Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
                     px(radius),
-                    if el.style.filled {
-                        fill_color
-                    } else {
-                        gpui::transparent_black()
-                    },
+                    gpui::transparent_black(),
                     px(sw),
                     color,
                     Default::default(),
                 ));
+            }
+        }
+        ElementKind::Diamond { rect } => {
+            let r = rect.normalized();
+            if r.w < 1.0 || r.h < 1.0 {
+                return;
+            }
+            let cx_w = r.x + r.w * 0.5;
+            let cy_w = r.y + r.h * 0.5;
+            let verts = [
+                Vec2::new(cx_w, r.top()),
+                Vec2::new(r.right(), cy_w),
+                Vec2::new(cx_w, r.bottom()),
+                Vec2::new(r.left(), cy_w),
+            ];
+            if el.style.filled {
+                let mut fb = PathBuilder::fill();
+                for (i, v) in verts.iter().enumerate() {
+                    let s = vp.world_to_screen(*v);
+                    if i == 0 {
+                        fb.move_to(point(px(s.x), px(s.y)));
+                    } else {
+                        fb.line_to(point(px(s.x), px(s.y)));
+                    }
+                }
+                fb.close();
+                if let Ok(p) = fb.build() {
+                    window.paint_path(p, fill_color);
+                }
+            }
+            let passes: u64 = if rough && stroke_style == StrokeStyle::Solid { 2 } else { 1 };
+            for pass in 0..passes {
+                let mut builder = stroke_builder_styled(
+                    if pass == 0 { sw } else { (sw * 0.65).max(0.8) },
+                    stroke_style,
+                );
+                if rough {
+                    for i in 0..4 {
+                        add_rough_line(
+                            &mut builder,
+                            verts[i],
+                            verts[(i + 1) % 4],
+                            vp,
+                            seed.wrapping_add(pass * 89 + i as u64 * 17),
+                            1.8,
+                        );
+                    }
+                } else {
+                    for (i, v) in verts.iter().enumerate() {
+                        let s = vp.world_to_screen(*v);
+                        if i == 0 {
+                            builder.move_to(point(px(s.x), px(s.y)));
+                        } else {
+                            builder.line_to(point(px(s.x), px(s.y)));
+                        }
+                    }
+                    builder.close();
+                }
+                if let Ok(p) = builder.build() {
+                    let c = if pass == 0 {
+                        color
+                    } else {
+                        Hsla { a: color.a * 0.55, ..color }
+                    };
+                    window.paint_path(p, c);
+                }
             }
         }
         ElementKind::Ellipse { rect } => {
@@ -569,8 +718,12 @@ fn paint_element(
                 }
             }
             if rough {
-                for pass in 0..2_u64 {
-                    let mut builder = stroke_builder(if pass == 0 { sw } else { (sw * 0.65).max(0.8) });
+                let passes: u64 = if stroke_style == StrokeStyle::Solid { 2 } else { 1 };
+                for pass in 0..passes {
+                    let mut builder = stroke_builder_styled(
+                        if pass == 0 { sw } else { (sw * 0.65).max(0.8) },
+                        stroke_style,
+                    );
                     add_ellipse_path(&mut builder, r, vp, Some(seed.wrapping_add(pass * 53)));
                     if let Ok(path) = builder.build() {
                         let c = if pass == 0 {
@@ -582,7 +735,7 @@ fn paint_element(
                     }
                 }
             } else {
-                let mut builder = stroke_builder(sw);
+                let mut builder = stroke_builder_styled(sw, stroke_style);
                 add_ellipse_path(&mut builder, r, vp, None);
                 if let Ok(path) = builder.build() {
                     window.paint_path(path, color);
@@ -607,7 +760,7 @@ fn paint_element(
                 return;
             }
 
-            let mut builder = stroke_builder(sw);
+            let mut builder = stroke_builder_styled(sw, stroke_style);
             let p0 = vp.world_to_screen(points[0]);
             builder.move_to(point(px(p0.x), px(p0.y)));
             for win in points.windows(2) {
@@ -628,6 +781,7 @@ fn paint_element(
         ElementKind::Arrow {
             start,
             end,
+            arrow_start,
             arrowhead,
         } => {
             let s = vp.world_to_screen(*start);
@@ -636,31 +790,54 @@ fn paint_element(
                 return;
             }
             if rough {
-                let mut builder = stroke_builder(sw);
+                let mut builder = stroke_builder_styled(sw, stroke_style);
                 add_rough_line(&mut builder, *start, *end, vp, seed, 2.2);
-                if *arrowhead
-                    && let Some((p1, p2)) = arrowhead_points(*start, *end, el.style.stroke_width)
-                {
-                    add_rough_line(&mut builder, p1, *end, vp, seed.wrapping_add(11), 1.0);
-                    add_rough_line(&mut builder, p2, *end, vp, seed.wrapping_add(23), 1.0);
-                }
                 if let Ok(path) = builder.build() {
                     window.paint_path(path, color);
                 }
+                let mut hb = stroke_builder(sw);
+                if *arrow_start
+                    && let Some((p1, p2)) = arrowhead_points(*end, *start, el.style.stroke_width)
+                {
+                    add_rough_line(&mut hb, p1, *start, vp, seed.wrapping_add(31), 1.0);
+                    add_rough_line(&mut hb, p2, *start, vp, seed.wrapping_add(43), 1.0);
+                }
+                if *arrowhead
+                    && let Some((p1, p2)) = arrowhead_points(*start, *end, el.style.stroke_width)
+                {
+                    add_rough_line(&mut hb, p1, *end, vp, seed.wrapping_add(11), 1.0);
+                    add_rough_line(&mut hb, p2, *end, vp, seed.wrapping_add(23), 1.0);
+                }
+                if let Ok(path) = hb.build() {
+                    window.paint_path(path, color);
+                }
             } else {
-                let mut builder = stroke_builder(sw);
+                let mut builder = stroke_builder_styled(sw, stroke_style);
                 builder.move_to(point(px(s.x), px(s.y)));
                 builder.line_to(point(px(e.x), px(e.y)));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+                let mut hb = stroke_builder(sw);
+                if *arrow_start
+                    && let Some((p1, p2)) = arrowhead_points(*end, *start, el.style.stroke_width)
+                {
+                    let sp1 = vp.world_to_screen(p1);
+                    let sp2 = vp.world_to_screen(p2);
+                    hb.move_to(point(px(sp1.x), px(sp1.y)));
+                    hb.line_to(point(px(s.x), px(s.y)));
+                    hb.line_to(point(px(sp2.x), px(sp2.y)));
+                }
                 if *arrowhead
                     && let Some((p1, p2)) = arrowhead_points(*start, *end, el.style.stroke_width)
                 {
                     let sp1 = vp.world_to_screen(p1);
                     let sp2 = vp.world_to_screen(p2);
-                    builder.move_to(point(px(sp1.x), px(sp1.y)));
-                    builder.line_to(point(px(e.x), px(e.y)));
-                    builder.line_to(point(px(sp2.x), px(sp2.y)));
+                    hb.move_to(point(px(sp1.x), px(sp1.y)));
+                    hb.line_to(point(px(e.x), px(e.y)));
+                    hb.line_to(point(px(sp2.x), px(sp2.y)));
                 }
-                if let Ok(path) = builder.build() {
+                if let Ok(path) = hb.build() {
                     window.paint_path(path, color);
                 }
             }
@@ -744,6 +921,15 @@ fn stroke_builder(width: f32) -> PathBuilder {
         line_join: LineJoin::Round,
         ..Default::default()
     }))
+}
+
+fn stroke_builder_styled(width: f32, style: StrokeStyle) -> PathBuilder {
+    let b = stroke_builder(width);
+    match style {
+        StrokeStyle::Solid => b,
+        StrokeStyle::Dashed => b.dash_array(&[px(width * 3.8 + 3.0), px(width * 2.2 + 2.0)]),
+        StrokeStyle::Dotted => b.dash_array(&[px((width * 0.5).max(1.0)), px(width * 2.2 + 2.0)]),
+    }
 }
 
 fn add_ellipse_path(builder: &mut PathBuilder, rect: Rect, vp: Viewport, rough_seed: Option<u64>) {
@@ -976,6 +1162,11 @@ fn paint_selection(
     if visible.len() == 1 {
         let el = visible[0];
         let is_arrow = matches!(el.kind, ElementKind::Arrow { .. });
+        let outline_color = if el.locked {
+            theme.text_muted
+        } else {
+            theme.selection
+        };
         if !is_arrow {
             let b = el.bounds().expand(pad_world);
             let tl = vp.world_to_screen(Vec2::new(b.left(), b.top()));
@@ -986,24 +1177,26 @@ fn paint_selection(
                 px(3.0),
                 gpui::transparent_black(),
                 px(1.5),
-                theme.selection,
+                outline_color,
                 Default::default(),
             ));
         }
-        // Interactive handles
-        let hs = if is_arrow { 10.0 } else { 8.0 };
-        let half = hs * 0.5;
-        let radius = if is_arrow { half } else { 2.5 };
-        for (_, pos) in handle_positions(el, pad_world) {
-            let sp = vp.world_to_screen(pos);
-            window.paint_quad(quad(
-                Bounds::new(point(px(sp.x - half), px(sp.y - half)), size(px(hs), px(hs))),
-                px(radius),
-                handle_fill,
-                px(1.75),
-                theme.selection,
-                Default::default(),
-            ));
+        // Locked elements omit resize handles so they feel unmistakably locked.
+        if !el.locked {
+            let hs = if is_arrow { 10.0 } else { 8.0 };
+            let half = hs * 0.5;
+            let radius = if is_arrow { half } else { 2.5 };
+            for (_, pos) in handle_positions(el, pad_world) {
+                let sp = vp.world_to_screen(pos);
+                window.paint_quad(quad(
+                    Bounds::new(point(px(sp.x - half), px(sp.y - half)), size(px(hs), px(hs))),
+                    px(radius),
+                    handle_fill,
+                    px(1.75),
+                    theme.selection,
+                    Default::default(),
+                ));
+            }
         }
         return;
     }
