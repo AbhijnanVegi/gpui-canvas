@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -37,9 +38,78 @@ pub fn parse_clipboard_elements(raw: &str) -> Option<Vec<Element>> {
     Some(env.elements)
 }
 
-pub fn default_scene_path() -> PathBuf {
+pub fn diagrams_dir() -> PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("gpui-canvas").join("scene.json")
+    base.join("gpui-canvas")
+}
+
+pub fn default_scene_path() -> PathBuf {
+    diagrams_dir().join("scene.json")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedDiagram {
+    pub path: PathBuf,
+    pub name: String,
+    pub element_count: usize,
+    pub modified_secs: u64,
+}
+
+/// Lists valid saved diagram JSON files in `dir`, newest first.
+pub fn list_saved_diagrams(dir: &Path) -> Vec<SavedDiagram> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(scene) = load_scene(&path) else {
+            continue;
+        };
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("diagram")
+            .to_string();
+        out.push(SavedDiagram {
+            path,
+            name,
+            element_count: scene.elements.len(),
+            modified_secs,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.modified_secs
+            .cmp(&a.modified_secs)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Returns a fresh unused diagram filename (`diagram-1.json`, `diagram-2.json`, ...) in `dir`.
+pub fn new_diagram_path(dir: &Path) -> PathBuf {
+    for n in 1..10_000 {
+        let candidate = dir.join(format!("diagram-{n}.json"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join("diagram-new.json")
 }
 
 pub fn default_svg_path(scene_path: &Path) -> PathBuf {
@@ -393,5 +463,39 @@ mod tests {
         assert_eq!(parse_clipboard_elements(&encoded), Some(vec![el]));
         assert_eq!(parse_clipboard_elements("just plain text"), None);
         assert_eq!(parse_clipboard_elements(r#"{"other": true}"#), None);
+    }
+
+    #[test]
+    fn list_and_allocate_saved_diagrams() {
+        let dir = std::env::temp_dir().join(format!("gpui-canvas-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p1 = new_diagram_path(&dir);
+        assert!(p1.ends_with("diagram-1.json"));
+
+        let mut s1 = Scene::default();
+        s1.push_element(
+            ElementKind::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 10.0,
+                    h: 10.0,
+                },
+            },
+            Style::default(),
+        );
+        save_scene(&s1, &p1).expect("save s1");
+        let p2 = new_diagram_path(&dir);
+        assert!(p2.ends_with("diagram-2.json"));
+        save_scene(&Scene::default(), &p2).expect("save s2");
+
+        // Write an invalid json file that should be skipped cleanly.
+        fs::write(dir.join("broken.json"), "not json").expect("write broken");
+
+        let list = list_saved_diagrams(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|d| d.name == "diagram-1" && d.element_count == 1));
+        assert!(list.iter().any(|d| d.name == "diagram-2" && d.element_count == 0));
     }
 }

@@ -95,24 +95,45 @@ fn hint_chip(key: &'static str, label: &'static str, theme: &CanvasTheme) -> imp
         )
 }
 
-pub fn render_file_badge(app: &CanvasApp, theme: &CanvasTheme) -> impl IntoElement {
+pub fn render_file_badge(
+    app: &CanvasApp,
+    theme: &CanvasTheme,
+    cx: &mut Context<CanvasApp>,
+) -> impl IntoElement {
     let name = file_name(&app.file_path);
     let dirty = app.dirty;
+    let open = app.menu_open;
     floating_card(theme)
+        .id("file-menu-btn")
         .absolute()
         .top(px(16.0))
         .left(px(16.0))
         .h(px(38.0))
         .px_2p5()
+        .cursor_pointer()
         .flex()
         .items_center()
         .gap_2()
-        .child(icon(Icon::Menu, 15.0, theme.text_muted))
+        .when(open, |el| {
+            el.bg(theme.surface_active).border_color(theme.selection)
+        })
+        .when(!open, |el| el.hover(|s| s.bg(theme.surface_hover)))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_menu(cx);
+        }))
+        .child(icon(
+            Icon::Menu,
+            15.0,
+            if open { theme.accent } else { theme.text_muted },
+        ))
         .child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text)
+                .text_color(if open { theme.accent } else { theme.text })
                 .child(name),
         )
         .when(dirty, |d| {
@@ -122,6 +143,256 @@ pub fn render_file_badge(app: &CanvasApp, theme: &CanvasTheme) -> impl IntoEleme
                     .h(px(6.0))
                     .rounded_full()
                     .bg(theme.selection),
+            )
+        })
+}
+
+pub fn render_menu_popover(
+    app: &CanvasApp,
+    theme: &CanvasTheme,
+    cx: &mut Context<CanvasApp>,
+) -> impl IntoElement {
+    let current_path = app.file_path.clone();
+    let recent = app.recent_diagrams.clone();
+
+    let mut rows = Vec::with_capacity(recent.len());
+    for (idx, item) in recent.into_iter().enumerate() {
+        let is_current = item.path == current_path;
+        let open_path = item.path.clone();
+        let del_path = item.path.clone();
+        let count_label = if item.element_count == 1 {
+            "1 obj".to_string()
+        } else {
+            format!("{} obj", item.element_count)
+        };
+
+        rows.push(
+            div()
+                .id(("recent-item", idx))
+                .px_2()
+                .py_1p5()
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .bg(if is_current {
+                    theme.surface_active
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(!is_current, |el| el.hover(|s| s.bg(theme.surface_hover)))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_diagram(open_path.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(if is_current {
+                                    theme.selection
+                                } else {
+                                    theme.panel_border
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_current {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_current {
+                                    theme.accent
+                                } else {
+                                    theme.text
+                                })
+                                .child(item.name),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .child(count_label),
+                        )
+                        .when(!is_current, |d| {
+                            d.child(
+                                div()
+                                    .id(("recent-del", idx))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(theme.danger_bg))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_saved_diagram(del_path.clone(), cx);
+                                    }))
+                                    .child(icon(Icon::Trash, 12.0, theme.text_muted)),
+                            )
+                        }),
+                ),
+        );
+    }
+
+    floating_card(theme)
+        .absolute()
+        .top(px(62.0))
+        .left(px(16.0))
+        .w(px(252.0))
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(menu_action_row(
+            "menu-new",
+            Icon::Plus,
+            "New diagram",
+            "",
+            theme,
+            false,
+            cx,
+            |t, cx| t.new_diagram(cx),
+        ))
+        .child(menu_action_row(
+            "menu-save",
+            Icon::Save,
+            "Save",
+            "Ctrl+S",
+            theme,
+            false,
+            cx,
+            |t, cx| t.save_to_disk(cx),
+        ))
+        .child(menu_action_row(
+            "menu-svg",
+            Icon::ExportSvg,
+            "Export SVG",
+            "Ctrl+E",
+            theme,
+            false,
+            cx,
+            |t, cx| t.export_svg(cx),
+        ))
+        .child(menu_action_row(
+            "menu-clear",
+            Icon::Trash,
+            "Clear canvas",
+            "",
+            theme,
+            true,
+            cx,
+            |t, cx| t.clear_canvas(cx),
+        ))
+        .child(div().my_1().h(px(1.0)).w_full().bg(theme.panel_border))
+        .child(
+            div()
+                .px_2()
+                .pb_0p5()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_muted)
+                .child("Previous diagrams"),
+        )
+        .when(rows.is_empty(), |d| {
+            d.child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .opacity(0.8)
+                    .child("No saved diagrams yet. Press Ctrl+S to save."),
+            )
+        })
+        .when(!rows.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .max_h(px(280.0))
+                    .overflow_y_hidden()
+                    .children(rows),
+            )
+        })
+}
+
+fn menu_action_row(
+    id: &'static str,
+    ic: Icon,
+    label: &'static str,
+    shortcut: &'static str,
+    theme: &CanvasTheme,
+    danger: bool,
+    cx: &mut Context<CanvasApp>,
+    handler: impl Fn(&mut CanvasApp, &mut Context<CanvasApp>) + 'static,
+) -> impl IntoElement {
+    let fg = if danger { theme.danger } else { theme.text };
+    div()
+        .id(id)
+        .px_2()
+        .py_1p5()
+        .rounded(px(7.0))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .hover(|s| {
+            s.bg(if danger {
+                theme.danger_bg
+            } else {
+                theme.surface_hover
+            })
+        })
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            handler(this, cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon(ic, 14.0, fg))
+                .child(div().text_xs().text_color(fg).child(label)),
+        )
+        .when(!shortcut.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme.text_muted)
+                    .child(shortcut),
             )
         })
 }

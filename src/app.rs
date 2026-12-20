@@ -12,7 +12,8 @@ use crate::hit_test::{
     Handle, apply_resize_handle, hit_test_handles, hit_test_marquee, hit_test_scene,
 };
 use crate::io::{
-    default_svg_path, export_svg_to_file, load_scene, parse_clipboard_elements, save_scene,
+    SavedDiagram, default_svg_path, diagrams_dir, export_svg_to_file, list_saved_diagrams,
+    load_scene, new_diagram_path, parse_clipboard_elements, save_scene,
     serialize_clipboard_elements,
 };
 use crate::render::{ActiveTextRender, CanvasTheme, RenderSnapshot, canvas_layer, selection_pad_world};
@@ -97,6 +98,8 @@ pub struct CanvasApp {
     pub hovered_handle: Option<Handle>,
     pub file_path: PathBuf,
     pub dirty: bool,
+    pub menu_open: bool,
+    pub recent_diagrams: Vec<SavedDiagram>,
     pub dark_mode: bool,
     pub toast: Option<Toast>,
     pub last_viewport_size: Vec2,
@@ -156,6 +159,8 @@ impl CanvasApp {
             hovered_handle: None,
             file_path,
             dirty: false,
+            menu_open: false,
+            recent_diagrams: Vec::new(),
             dark_mode: false,
             toast,
             last_viewport_size: Vec2::new(1280.0, 800.0),
@@ -186,7 +191,130 @@ impl CanvasApp {
     }
 
     pub fn show_inspector(&self) -> bool {
-        !self.is_editing_text() && (!self.selected_ids.is_empty() || self.tool != Tool::Select)
+        !self.menu_open
+            && !self.is_editing_text()
+            && (!self.selected_ids.is_empty() || self.tool != Tool::Select)
+    }
+
+    pub fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = !self.menu_open;
+        if self.menu_open {
+            self.refresh_recent_diagrams();
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_recent_diagrams(&mut self) {
+        let dir = self
+            .file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(diagrams_dir);
+        let mut items = list_saved_diagrams(&dir);
+        let default_dir = diagrams_dir();
+        if default_dir != dir {
+            for item in list_saved_diagrams(&default_dir) {
+                if !items.iter().any(|existing| existing.path == item.path) {
+                    items.push(item);
+                }
+            }
+            items.sort_by(|a, b| {
+                b.modified_secs
+                    .cmp(&a.modified_secs)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+        self.recent_diagrams = items;
+    }
+
+    fn autosave_if_dirty(&mut self) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit();
+        }
+        if self.dirty && save_scene(&self.scene, &self.file_path).is_ok() {
+            self.dirty = false;
+        }
+    }
+
+    pub fn new_diagram(&mut self, cx: &mut Context<Self>) {
+        self.autosave_if_dirty();
+        let dir = self
+            .file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(diagrams_dir);
+        self.file_path = new_diagram_path(&dir);
+        self.scene = Scene::default();
+        self.history.clear();
+        self.selected_ids.clear();
+        self.hovered_id = None;
+        self.hovered_handle = None;
+        self.drag = None;
+        self.dirty = false;
+        self.menu_open = false;
+        self.tool = Tool::Select;
+        self.show_toast(format!("New diagram {}", file_name(&self.file_path)), false);
+        cx.notify();
+    }
+
+    pub fn open_diagram(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if path == self.file_path {
+            self.menu_open = false;
+            cx.notify();
+            return;
+        }
+        self.autosave_if_dirty();
+        match load_scene(&path) {
+            Ok(scene) => {
+                self.file_path = path;
+                self.scene = scene;
+                self.history.clear();
+                self.selected_ids.clear();
+                self.hovered_id = None;
+                self.hovered_handle = None;
+                self.drag = None;
+                self.text_edit = None;
+                self.dirty = false;
+                self.menu_open = false;
+                self.show_toast(format!("Opened {}", file_name(&self.file_path)), false);
+            }
+            Err(err) => {
+                self.show_toast(format!("Open failed: {err}"), true);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn delete_saved_diagram(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if path == self.file_path {
+            return;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                self.refresh_recent_diagrams();
+                self.show_toast(format!("Deleted {}", file_name(&path)), false);
+            }
+            Err(err) => {
+                self.show_toast(format!("Delete failed: {err}"), true);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn clear_canvas(&mut self, cx: &mut Context<Self>) {
+        if !self.scene.elements.is_empty() {
+            self.record_history();
+            self.scene.elements.clear();
+            self.selected_ids.clear();
+            self.hovered_id = None;
+            self.hovered_handle = None;
+            self.dirty = true;
+            self.show_toast("Canvas cleared", false);
+        }
+        self.menu_open = false;
+        cx.notify();
     }
 
     pub fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
@@ -600,6 +728,9 @@ impl CanvasApp {
         match save_scene(&self.scene, &self.file_path) {
             Ok(()) => {
                 self.dirty = false;
+                if self.menu_open {
+                    self.refresh_recent_diagrams();
+                }
                 self.show_toast(format!("Saved {}", self.file_path.display()), false);
             }
             Err(err) => {
@@ -815,6 +946,12 @@ impl CanvasApp {
             return;
         }
         if button != MouseButton::Left {
+            return;
+        }
+
+        if self.menu_open {
+            self.menu_open = false;
+            cx.notify();
             return;
         }
 
@@ -1329,7 +1466,9 @@ impl CanvasApp {
             "]" => self.bring_selected_to_front(cx),
             "[" => self.send_selected_to_back(cx),
             "escape" => {
-                if self.drag.is_some() {
+                if self.menu_open {
+                    self.menu_open = false;
+                } else if self.drag.is_some() {
                     self.drag = None;
                 } else {
                     self.selected_ids.clear();
@@ -1485,9 +1624,12 @@ impl Render for CanvasApp {
             .when(self.scene.elements.is_empty() && !self.is_editing_text(), |d| {
                 d.child(ui::render_empty_hint(&theme))
             })
-            .child(ui::render_file_badge(self, &theme))
+            .child(ui::render_file_badge(self, &theme, cx))
             .child(ui::render_toolbar(self, &theme, cx))
             .child(ui::render_actions(self, &theme, cx))
+            .when(self.menu_open, |d| {
+                d.child(ui::render_menu_popover(self, &theme, cx))
+            })
             .when(self.show_inspector(), |d| {
                 d.child(ui::render_inspector(self, &theme, cx))
             })
