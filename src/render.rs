@@ -685,20 +685,38 @@ fn add_ellipse_path(builder: &mut PathBuilder, rect: Rect, vp: Viewport, rough_s
     let ry = r.h * 0.5;
 
     if let Some(seed) = rough_seed {
-        let segs = 28;
-        let amp = 0.032;
-        for i in 0..=segs {
-            let t = i as f32 / segs as f32;
-            let angle = t * std::f32::consts::TAU;
-            let w_rx = rx * (1.0 + jitter(seed, i as u64 * 2) * amp);
-            let w_ry = ry * (1.0 + jitter(seed, i as u64 * 2 + 1) * amp);
-            let s = vp.world_to_screen(Vec2::new(cx + angle.cos() * w_rx, cy + angle.sin() * w_ry));
-            if i == 0 {
-                builder.move_to(point(px(s.x), px(s.y)));
-            } else {
-                builder.line_to(point(px(s.x), px(s.y)));
-            }
+        // Smooth closed Catmull-Rom spline converted to cubic Béziers (like Rough.js / Excalidraw).
+        let n = 12_usize;
+        let amp = 0.018_f32;
+        let cx_off = jitter(seed, 101) * 1.1;
+        let cy_off = jitter(seed, 102) * 1.1;
+        let phase = jitter(seed, 103) * 0.25;
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let angle = phase + (i as f32 / n as f32) * std::f32::consts::TAU;
+            let rad_wobble = 1.0 + jitter(seed, i as u64 * 3) * amp;
+            let wx = cx + cx_off + angle.cos() * rx * rad_wobble;
+            let wy = cy + cy_off + angle.sin() * ry * rad_wobble;
+            pts.push(vp.world_to_screen(Vec2::new(wx, wy)));
         }
+
+        builder.move_to(point(px(pts[0].x), px(pts[0].y)));
+        for i in 0..n {
+            let p0 = pts[(i + n - 1) % n];
+            let p1 = pts[i];
+            let p2 = pts[(i + 1) % n];
+            let p3 = pts[(i + 2) % n];
+            let cp1 = point(
+                px(p1.x + (p2.x - p0.x) / 6.0),
+                px(p1.y + (p2.y - p0.y) / 6.0),
+            );
+            let cp2 = point(
+                px(p2.x - (p3.x - p1.x) / 6.0),
+                px(p2.y - (p3.y - p1.y) / 6.0),
+            );
+            builder.cubic_bezier_to(point(px(p2.x), px(p2.y)), cp1, cp2);
+        }
+        builder.close();
         return;
     }
 
