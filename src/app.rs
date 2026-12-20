@@ -638,6 +638,14 @@ impl CanvasApp {
     pub fn toggle_grid(&mut self, cx: &mut Context<Self>) {
         self.show_grid = !self.show_grid;
         self.persist_settings();
+        self.show_toast(
+            if self.show_grid {
+                "Dot grid shown"
+            } else {
+                "Dot grid hidden"
+            },
+            false,
+        );
         cx.notify();
     }
 
@@ -2171,7 +2179,7 @@ impl CanvasApp {
                 "g" if shift => self.ungroup_selected(cx),
                 "g" => self.group_selected(cx),
                 "l" if shift => self.toggle_lock_selected(cx),
-                "'" => self.toggle_grid(cx),
+                "'" | "apostrophe" => self.toggle_grid(cx),
                 "z" if shift => self.redo(cx),
                 "z" => self.undo(cx),
                 "y" => self.redo(cx),

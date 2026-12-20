@@ -43,7 +43,7 @@ impl CanvasTheme {
             dark: true,
             bg_hex: "#121212",
             bg: rgb(0x121212).into(),
-            grid_dot: rgb(0x3a3a44).alpha(0.55).into(),
+            grid_dot: rgb(0x484856).alpha(0.75).into(),
             origin_axis: rgb(0xa8a5ff).alpha(0.24).into(),
             panel_bg: rgb(0x232329).alpha(0.96).into(),
             panel_border: rgb(0x363642).into(),
@@ -66,7 +66,7 @@ impl CanvasTheme {
             dark: false,
             bg_hex: "#ffffff",
             bg: rgb(0xffffff).into(),
-            grid_dot: rgb(0xd8dce3).alpha(0.9).into(),
+            grid_dot: rgb(0xcbd0da).alpha(0.92).into(),
             origin_axis: rgb(0x6965db).alpha(0.2).into(),
             panel_bg: rgb(0xffffff).alpha(0.98).into(),
             panel_border: rgb(0xe6e7ec).into(),
@@ -226,18 +226,31 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
 }
 
 fn paint_dot_grid(bounds: Bounds<Pixels>, vp: Viewport, theme: &CanvasTheme, window: &mut Window) {
-    let mut step_world = 28.0_f32;
-    while step_world * vp.zoom < 18.0 {
-        step_world *= 2.0;
-    }
-    while step_world * vp.zoom > 88.0 {
-        step_world *= 0.5;
-    }
-
     let left = f32::from(bounds.left());
     let top = f32::from(bounds.top());
     let right = f32::from(bounds.right());
     let bottom = f32::from(bounds.bottom());
+    let view_w = (right - left).max(1.0);
+    let view_h = (bottom - top).max(1.0);
+
+    // Pick a clean power-of-2 world spacing so dots stay airy and readable at any zoom/window size.
+    if !vp.zoom.is_finite() || vp.zoom <= 0.0 {
+        return;
+    }
+    let mut step_world = 32.0_f32;
+    while step_world * vp.zoom < 28.0 {
+        step_world *= 2.0;
+    }
+    while step_world * vp.zoom > 96.0 {
+        step_world *= 0.5;
+    }
+    // Never disappear on large/ultrawide monitors: coarsen step until dot count stays bounded.
+    let max_dots = 2800.0_f32;
+    while ((view_w / (step_world * vp.zoom)) + 2.0) * ((view_h / (step_world * vp.zoom)) + 2.0)
+        > max_dots
+    {
+        step_world *= 2.0;
+    }
 
     let world_min = vp.screen_to_world(Vec2::new(left, top));
     let world_max = vp.screen_to_world(Vec2::new(right, bottom));
@@ -247,18 +260,14 @@ fn paint_dot_grid(bounds: Bounds<Pixels>, vp: Viewport, theme: &CanvasTheme, win
     let start_y = (world_min.y / step_world).floor() as i64;
     let end_y = (world_max.y / step_world).ceil() as i64;
 
-    if (end_x - start_x) * (end_y - start_y) > 8000 {
-        return;
-    }
-
-    let dot_size = (2.0 * vp.zoom.sqrt()).clamp(1.5, 2.75);
+    let dot_size = (2.2 * vp.zoom.sqrt()).clamp(2.0, 3.0);
     let half = dot_size * 0.5;
     let corner = px(half);
 
     for gx in start_x..=end_x {
-        let sx = gx as f32 * step_world * vp.zoom + vp.offset.x;
+        let sx = (gx as f32 * step_world * vp.zoom + vp.offset.x).round();
         for gy in start_y..=end_y {
-            let sy = gy as f32 * step_world * vp.zoom + vp.offset.y;
+            let sy = (gy as f32 * step_world * vp.zoom + vp.offset.y).round();
             window.paint_quad(quad(
                 Bounds::new(
                     point(px(sx - half), px(sy - half)),
