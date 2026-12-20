@@ -2,15 +2,20 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, CursorStyle, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, ScrollEvent,
-    Styled, Window, div, prelude::FluentBuilder as _, px,
+    ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render,
+    ScrollEvent, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::geometry::{Rect, Vec2, constrain_square, snap_angle_45};
-use crate::hit_test::hit_test_scene;
-use crate::io::{default_svg_path, export_svg_to_file, load_scene, save_scene};
-use crate::render::{ActiveTextRender, CanvasTheme, RenderSnapshot, canvas_layer};
+use crate::hit_test::{
+    Handle, apply_resize_handle, hit_test_handles, hit_test_marquee, hit_test_scene,
+};
+use crate::io::{
+    default_svg_path, export_svg_to_file, load_scene, parse_clipboard_elements, save_scene,
+    serialize_clipboard_elements,
+};
+use crate::render::{ActiveTextRender, CanvasTheme, RenderSnapshot, canvas_layer, selection_pad_world};
 use crate::scene::{
     Element, ElementKind, History, Scene, Style, TEXT_FONT_SIZE, Tool, format_hex,
 };
@@ -19,17 +24,32 @@ use crate::ui;
 const FREEHAND_MIN_DIST_PX: f32 = 2.0;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 const DOUBLE_CLICK_MAX_DIST_PX: f32 = 6.0;
+const PASTE_STEP: f32 = 24.0;
 
 #[derive(Debug, Clone)]
 enum DragAction {
     Pan {
         last_screen: Vec2,
     },
-    MoveElement {
-        id: u64,
+    MoveSelection {
+        ids: Vec<u64>,
         last_world: Vec2,
         moved: bool,
         pre_drag_snapshot: Vec<Element>,
+    },
+    ResizeElement {
+        id: u64,
+        handle: Handle,
+        original: Element,
+        original_bounds: Rect,
+        pre_drag_snapshot: Vec<Element>,
+        changed: bool,
+    },
+    Marquee {
+        start: Vec2,
+        current: Vec2,
+        additive: bool,
+        base_selection: Vec<u64>,
     },
     DrawRect {
         start: Vec2,
@@ -69,18 +89,24 @@ pub struct CanvasApp {
     pub scene: Scene,
     pub history: History,
     pub tool: Tool,
+    pub tool_locked: bool,
     pub style: Style,
     pub arrowhead_default: bool,
-    pub selected_id: Option<u64>,
+    pub selected_ids: Vec<u64>,
+    pub hovered_id: Option<u64>,
+    pub hovered_handle: Option<Handle>,
     pub file_path: PathBuf,
     pub dirty: bool,
     pub dark_mode: bool,
     pub toast: Option<Toast>,
     pub last_viewport_size: Vec2,
+    last_mouse_screen: Vec2,
     space_held: bool,
     drag: Option<DragAction>,
     text_edit: Option<TextEditState>,
     last_click: Option<(Instant, Vec2, Option<u64>)>,
+    internal_clipboard: Vec<Element>,
+    paste_count: u32,
 }
 
 impl Focusable for CanvasApp {
@@ -122,18 +148,24 @@ impl CanvasApp {
             scene,
             history: History::default(),
             tool: Tool::Select,
+            tool_locked: false,
             style: Style::default(),
             arrowhead_default: true,
-            selected_id: None,
+            selected_ids: Vec::new(),
+            hovered_id: None,
+            hovered_handle: None,
             file_path,
             dirty: false,
             dark_mode: true,
             toast,
             last_viewport_size: Vec2::new(1280.0, 800.0),
+            last_mouse_screen: Vec2::new(640.0, 400.0),
             space_held: false,
             drag: None,
             text_edit: None,
             last_click: None,
+            internal_clipboard: Vec::new(),
+            paste_count: 0,
         }
     }
 
@@ -167,6 +199,20 @@ impl CanvasApp {
         }
         self.tool = tool;
         self.drag = None;
+        self.hovered_handle = None;
+        cx.notify();
+    }
+
+    pub fn toggle_tool_lock(&mut self, cx: &mut Context<Self>) {
+        self.tool_locked = !self.tool_locked;
+        self.show_toast(
+            if self.tool_locked {
+                "Tool lock on"
+            } else {
+                "Tool lock off"
+            },
+            false,
+        );
         cx.notify();
     }
 
@@ -176,26 +222,30 @@ impl CanvasApp {
         if let Some(edit) = &mut self.text_edit {
             edit.style.stroke_color = hex.clone();
         }
-        if let Some(id) = self.selected_id
-            && self.text_edit.is_none()
-        {
+        if !self.selected_ids.is_empty() && self.text_edit.is_none() {
             self.record_history();
-            if let Some(el) = self.scene.find_mut(id) {
-                el.style.stroke_color = hex;
-                self.dirty = true;
+            let ids = self.selected_ids.clone();
+            for id in ids {
+                if let Some(el) = self.scene.find_mut(id) {
+                    el.style.stroke_color = hex.clone();
+                }
             }
+            self.dirty = true;
         }
         cx.notify();
     }
 
     pub fn set_stroke_width(&mut self, width: f32, cx: &mut Context<Self>) {
         self.style.stroke_width = width;
-        if let Some(id) = self.selected_id {
+        if !self.selected_ids.is_empty() {
             self.record_history();
-            if let Some(el) = self.scene.find_mut(id) {
-                el.style.stroke_width = width;
-                self.dirty = true;
+            let ids = self.selected_ids.clone();
+            for id in ids {
+                if let Some(el) = self.scene.find_mut(id) {
+                    el.style.stroke_width = width;
+                }
             }
+            self.dirty = true;
         }
         cx.notify();
     }
@@ -203,12 +253,31 @@ impl CanvasApp {
     pub fn toggle_fill(&mut self, cx: &mut Context<Self>) {
         let next = !self.style.filled;
         self.style.filled = next;
-        if let Some(id) = self.selected_id {
+        if !self.selected_ids.is_empty() {
             self.record_history();
-            if let Some(el) = self.scene.find_mut(id) {
-                el.style.filled = next;
-                self.dirty = true;
+            let ids = self.selected_ids.clone();
+            for id in ids {
+                if let Some(el) = self.scene.find_mut(id) {
+                    el.style.filled = next;
+                }
             }
+            self.dirty = true;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_rough(&mut self, cx: &mut Context<Self>) {
+        let next = !self.style.rough;
+        self.style.rough = next;
+        if !self.selected_ids.is_empty() {
+            self.record_history();
+            let ids = self.selected_ids.clone();
+            for id in ids {
+                if let Some(el) = self.scene.find_mut(id) {
+                    el.style.rough = next;
+                }
+            }
+            self.dirty = true;
         }
         cx.notify();
     }
@@ -216,20 +285,27 @@ impl CanvasApp {
     pub fn toggle_arrowhead(&mut self, cx: &mut Context<Self>) {
         let next = !self.arrowhead_default;
         self.arrowhead_default = next;
-        if let Some(id) = self.selected_id {
-            let is_arrow = matches!(
-                self.scene.find(id).map(|e| &e.kind),
-                Some(ElementKind::Arrow { .. })
-            );
-            if is_arrow {
-                self.record_history();
+        let arrow_ids: Vec<u64> = self
+            .selected_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                matches!(
+                    self.scene.find(*id).map(|e| &e.kind),
+                    Some(ElementKind::Arrow { .. })
+                )
+            })
+            .collect();
+        if !arrow_ids.is_empty() {
+            self.record_history();
+            for id in arrow_ids {
                 if let Some(el) = self.scene.find_mut(id)
                     && let ElementKind::Arrow { arrowhead, .. } = &mut el.kind
                 {
                     *arrowhead = next;
-                    self.dirty = true;
                 }
             }
+            self.dirty = true;
         }
         cx.notify();
     }
@@ -239,18 +315,208 @@ impl CanvasApp {
         cx.notify();
     }
 
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected_ids = self.scene.elements.iter().map(|e| e.id).collect();
+        self.tool = Tool::Select;
+        cx.notify();
+    }
+
+    pub fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let copied: Vec<Element> = self
+            .scene
+            .elements
+            .iter()
+            .filter(|e| self.selected_ids.contains(&e.id))
+            .cloned()
+            .collect();
+        if copied.is_empty() {
+            return;
+        }
+        let count = copied.len();
+        self.internal_clipboard = copied.clone();
+        self.paste_count = 0;
+
+        if let Ok(json) = serialize_clipboard_elements(&copied) {
+            cx.write_to_clipboard(ClipboardItem::new_string(json));
+        }
+        self.show_toast(
+            if count == 1 {
+                "Copied 1 item".to_string()
+            } else {
+                format!("Copied {count} items")
+            },
+            false,
+        );
+        cx.notify();
+    }
+
+    pub fn cut_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        self.copy_selected(cx);
+        self.paste_count = 0;
+        let ids = std::mem::take(&mut self.selected_ids);
+        self.record_history();
+        let count = ids.len();
+        for id in ids {
+            self.scene.remove(id);
+        }
+        self.dirty = true;
+        self.show_toast(
+            if count == 1 {
+                "Cut 1 item".to_string()
+            } else {
+                format!("Cut {count} items")
+            },
+            false,
+        );
+        cx.notify();
+    }
+
+    pub fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let clip_text = cx.read_from_clipboard().and_then(|item| item.text());
+
+        // Prefer structured gpui-canvas elements from the OS clipboard.
+        if let Some(raw) = &clip_text
+            && let Some(elements) = parse_clipboard_elements(raw)
+        {
+            self.paste_elements(elements);
+            cx.notify();
+            return;
+        }
+
+        // If the clipboard holds non-empty plain text from another app, insert a Text element!
+        if let Some(raw) = clip_text {
+            let sanitized = raw.replace("\r\n", "\n").replace('\r', "\n");
+            let trimmed = sanitized.trim_end();
+            if !trimmed.is_empty() {
+                let pos = self.scene.viewport.screen_to_world(self.last_mouse_screen);
+                self.record_history();
+                let id = self.scene.push_element(
+                    ElementKind::Text {
+                        position: pos,
+                        content: trimmed.to_string(),
+                        font_size: TEXT_FONT_SIZE,
+                    },
+                    self.style.clone(),
+                );
+                self.selected_ids = vec![id];
+                self.tool = Tool::Select;
+                self.dirty = true;
+                self.show_toast("Pasted text", false);
+                cx.notify();
+                return;
+            }
+        }
+
+        // Fallback to internal clipboard if OS clipboard was empty or unavailable.
+        if !self.internal_clipboard.is_empty() {
+            let elements = self.internal_clipboard.clone();
+            self.paste_elements(elements);
+            cx.notify();
+        }
+    }
+
+    fn paste_elements(&mut self, elements: Vec<Element>) {
+        self.paste_count = self.paste_count.saturating_add(1);
+        let shift = PASTE_STEP * self.paste_count as f32;
+        self.record_history();
+        let mut new_ids = Vec::with_capacity(elements.len());
+        for mut el in elements {
+            el.id = self.scene.alloc_id();
+            el.translate(Vec2::new(shift, shift));
+            new_ids.push(el.id);
+            self.scene.elements.push(el);
+        }
+        let count = new_ids.len();
+        self.selected_ids = new_ids;
+        self.tool = Tool::Select;
+        self.dirty = true;
+        self.show_toast(
+            if count == 1 {
+                "Pasted 1 item".to_string()
+            } else {
+                format!("Pasted {count} items")
+            },
+            false,
+        );
+    }
+
+    pub fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let clones: Vec<Element> = self
+            .scene
+            .elements
+            .iter()
+            .filter(|e| self.selected_ids.contains(&e.id))
+            .cloned()
+            .collect();
+        if clones.is_empty() {
+            return;
+        }
+        self.record_history();
+        let mut new_ids = Vec::with_capacity(clones.len());
+        for mut el in clones {
+            el.id = self.scene.alloc_id();
+            el.translate(Vec2::new(PASTE_STEP, PASTE_STEP));
+            new_ids.push(el.id);
+            self.scene.elements.push(el);
+        }
+        let count = new_ids.len();
+        self.selected_ids = new_ids;
+        self.tool = Tool::Select;
+        self.dirty = true;
+        self.show_toast(
+            if count == 1 {
+                "Duplicated 1 item".to_string()
+            } else {
+                format!("Duplicated {count} items")
+            },
+            false,
+        );
+        cx.notify();
+    }
+
+    pub fn bring_selected_to_front(&mut self, cx: &mut Context<Self>) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let snapshot = self.scene.elements.clone();
+        if self.scene.bring_to_front(&self.selected_ids) {
+            self.history.record(snapshot);
+            self.dirty = true;
+            self.show_toast("Brought to front", false);
+            cx.notify();
+        }
+    }
+
+    pub fn send_selected_to_back(&mut self, cx: &mut Context<Self>) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let snapshot = self.scene.elements.clone();
+        if self.scene.send_to_back(&self.selected_ids) {
+            self.history.record(snapshot);
+            self.dirty = true;
+            self.show_toast("Sent to back", false);
+            cx.notify();
+        }
+    }
+
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         if self.text_edit.is_some() {
             self.commit_text_edit();
         }
         if let Some(prev) = self.history.undo(self.scene.elements.clone()) {
             self.scene.elements = prev;
-            if self
-                .selected_id
-                .is_some_and(|id| self.scene.find(id).is_none())
-            {
-                self.selected_id = None;
-            }
+            self.selected_ids
+                .retain(|id| self.scene.find(*id).is_some());
             self.dirty = true;
             self.show_toast("Undo", false);
         }
@@ -263,12 +529,8 @@ impl CanvasApp {
         }
         if let Some(next) = self.history.redo(self.scene.elements.clone()) {
             self.scene.elements = next;
-            if self
-                .selected_id
-                .is_some_and(|id| self.scene.find(id).is_none())
-            {
-                self.selected_id = None;
-            }
+            self.selected_ids
+                .retain(|id| self.scene.find(*id).is_some());
             self.dirty = true;
             self.show_toast("Redo", false);
         }
@@ -276,12 +538,18 @@ impl CanvasApp {
     }
 
     pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_id.take() {
-            self.record_history();
-            self.scene.remove(id);
-            self.dirty = true;
-            cx.notify();
+        if self.selected_ids.is_empty() {
+            return;
         }
+        let ids = std::mem::take(&mut self.selected_ids);
+        self.record_history();
+        for id in ids {
+            self.scene.remove(id);
+        }
+        self.hovered_id = None;
+        self.hovered_handle = None;
+        self.dirty = true;
+        cx.notify();
     }
 
     pub fn zoom_by(&mut self, factor: f32, anchor: Option<Vec2>, cx: &mut Context<Self>) {
@@ -323,7 +591,9 @@ impl CanvasApp {
             Ok(scene) => {
                 self.scene = scene;
                 self.history.clear();
-                self.selected_id = None;
+                self.selected_ids.clear();
+                self.hovered_id = None;
+                self.hovered_handle = None;
                 self.dirty = false;
                 self.show_toast(format!("Loaded {}", self.file_path.display()), false);
             }
@@ -351,14 +621,18 @@ impl CanvasApp {
     }
 
     pub fn selected_is_arrow(&self) -> bool {
-        self.selected_id
-            .and_then(|id| self.scene.find(id))
-            .is_some_and(|el| matches!(el.kind, ElementKind::Arrow { .. }))
+        self.selected_ids.iter().any(|id| {
+            self.scene
+                .find(*id)
+                .is_some_and(|el| matches!(el.kind, ElementKind::Arrow { .. }))
+        })
     }
 
     pub fn active_arrowhead(&self) -> bool {
-        if let Some(el) = self.selected_id.and_then(|id| self.scene.find(id))
-            && let ElementKind::Arrow { arrowhead, .. } = el.kind
+        if let Some(el) = self.selected_ids.iter().find_map(|id| {
+            let el = self.scene.find(*id)?;
+            matches!(el.kind, ElementKind::Arrow { .. }).then_some(el)
+        }) && let ElementKind::Arrow { arrowhead, .. } = el.kind
         {
             return arrowhead;
         }
@@ -378,9 +652,7 @@ impl CanvasApp {
             self.record_history();
             if trimmed.is_empty() {
                 self.scene.remove(id);
-                if self.selected_id == Some(id) {
-                    self.selected_id = None;
-                }
+                self.selected_ids.retain(|s| *s != id);
             } else if let Some(el) = self.scene.find_mut(id) {
                 el.kind = ElementKind::Text {
                     position: edit.position,
@@ -400,7 +672,10 @@ impl CanvasApp {
                 },
                 edit.style,
             );
-            self.selected_id = Some(id);
+            self.selected_ids = vec![id];
+            if !self.tool_locked {
+                self.tool = Tool::Select;
+            }
             self.dirty = true;
         }
     }
@@ -415,7 +690,7 @@ impl CanvasApp {
             font_size,
         } = el.kind
         {
-            self.selected_id = Some(id);
+            self.selected_ids = vec![id];
             self.text_edit = Some(TextEditState {
                 editing_id: Some(id),
                 position,
@@ -446,13 +721,49 @@ impl CanvasApp {
                 end: *current,
                 arrowhead: self.arrowhead_default,
             },
-            DragAction::Pan { .. } | DragAction::MoveElement { .. } => return None,
+            _ => return None,
         };
         Some(Element {
             id: 0,
             kind,
             style: self.style.clone(),
         })
+    }
+
+    fn current_marquee(&self) -> Option<Rect> {
+        match &self.drag {
+            Some(DragAction::Marquee { start, current, .. }) => {
+                Some(Rect::from_points(*start, *current))
+            }
+            _ => None,
+        }
+    }
+
+    fn nudge_selected(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        self.record_history();
+        let ids = self.selected_ids.clone();
+        for id in ids {
+            if let Some(el) = self.scene.find_mut(id) {
+                el.translate(Vec2::new(dx, dy));
+            }
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
+    fn hit_test_single_selection_handle(&self, world: Vec2) -> Option<(u64, Handle)> {
+        if self.selected_ids.len() != 1 {
+            return None;
+        }
+        let id = self.selected_ids[0];
+        let el = self.scene.find(id)?;
+        let pad = selection_pad_world(self.scene.viewport);
+        let tol = 10.0 / self.scene.viewport.zoom.max(0.25);
+        let handle = hit_test_handles(el, world, pad, tol)?;
+        Some((id, handle))
     }
 
     fn on_pointer_down(
@@ -464,7 +775,9 @@ impl CanvasApp {
     ) {
         self.focus_handle.focus(window, cx);
         let screen = Vec2::new(f32::from(ev.position.x), f32::from(ev.position.y));
+        self.last_mouse_screen = screen;
         let world = self.scene.viewport.screen_to_world(screen);
+        let shift = ev.modifiers.shift;
 
         if button == MouseButton::Middle || (button == MouseButton::Left && self.space_held) {
             self.drag = Some(DragAction::Pan { last_screen: screen });
@@ -485,10 +798,27 @@ impl CanvasApp {
 
         match self.tool {
             Tool::Select => {
+                // 1) Check resize / endpoint handles on single selected element first.
+                if !shift && let Some((id, handle)) = self.hit_test_single_selection_handle(world)
+                    && let Some(orig) = self.scene.find(id).cloned()
+                {
+                    let orig_bounds = orig.bounds();
+                    self.drag = Some(DragAction::ResizeElement {
+                        id,
+                        handle,
+                        original: orig,
+                        original_bounds: orig_bounds,
+                        pre_drag_snapshot: self.scene.elements.clone(),
+                        changed: false,
+                    });
+                    cx.notify();
+                    return;
+                }
+
                 let tol = 8.0 / self.scene.viewport.zoom.max(0.25);
                 let hit = hit_test_scene(&self.scene, world, tol);
 
-                // Double-click text to edit inline.
+                // Double-click detection (text edit or Excalidraw-style double-click to add text).
                 let now = Instant::now();
                 let is_double = self.last_click.is_some_and(|(t, p, prev_id)| {
                     now.duration_since(t) <= DOUBLE_CLICK_WINDOW
@@ -497,53 +827,96 @@ impl CanvasApp {
                 });
                 self.last_click = Some((now, screen, hit));
 
-                if is_double && let Some(id) = hit && self.begin_text_edit_existing(id) {
-                    cx.notify();
-                    return;
+                if is_double {
+                    if let Some(id) = hit {
+                        if self.begin_text_edit_existing(id) {
+                            cx.notify();
+                            return;
+                        }
+                    } else {
+                        self.selected_ids.clear();
+                        self.text_edit = Some(TextEditState {
+                            editing_id: None,
+                            position: world,
+                            content: String::new(),
+                            font_size: TEXT_FONT_SIZE,
+                            style: self.style.clone(),
+                        });
+                        cx.notify();
+                        return;
+                    }
                 }
 
-                self.selected_id = hit;
                 if let Some(id) = hit {
-                    if let Some(el) = self.scene.find(id) {
+                    if shift {
+                        if let Some(pos) = self.selected_ids.iter().position(|s| *s == id) {
+                            self.selected_ids.remove(pos);
+                        } else {
+                            self.selected_ids.push(id);
+                        }
+                    } else if !self.selected_ids.contains(&id) {
+                        self.selected_ids = vec![id];
+                    }
+
+                    if self.selected_ids.len() == 1
+                        && let Some(el) = self.scene.find(self.selected_ids[0])
+                    {
                         self.style = el.style.clone();
                     }
-                    self.drag = Some(DragAction::MoveElement {
-                        id,
-                        last_world: world,
-                        moved: false,
-                        pre_drag_snapshot: self.scene.elements.clone(),
+
+                    if self.selected_ids.contains(&id) {
+                        self.drag = Some(DragAction::MoveSelection {
+                            ids: self.selected_ids.clone(),
+                            last_world: world,
+                            moved: false,
+                            pre_drag_snapshot: self.scene.elements.clone(),
+                        });
+                    }
+                } else {
+                    // Empty canvas drag starts marquee box selection.
+                    let base = if shift {
+                        self.selected_ids.clone()
+                    } else {
+                        self.selected_ids.clear();
+                        Vec::new()
+                    };
+                    self.drag = Some(DragAction::Marquee {
+                        start: world,
+                        current: world,
+                        additive: shift,
+                        base_selection: base,
                     });
                 }
             }
             Tool::Rect => {
-                self.selected_id = None;
+                self.selected_ids.clear();
                 self.drag = Some(DragAction::DrawRect {
                     start: world,
                     current: world,
                 });
             }
             Tool::Ellipse => {
-                self.selected_id = None;
+                self.selected_ids.clear();
                 self.drag = Some(DragAction::DrawEllipse {
                     start: world,
                     current: world,
                 });
             }
             Tool::Freehand => {
-                self.selected_id = None;
+                self.selected_ids.clear();
                 self.drag = Some(DragAction::DrawFreehand {
                     points: vec![world],
                 });
             }
             Tool::Arrow => {
-                self.selected_id = None;
+                self.selected_ids.clear();
                 self.drag = Some(DragAction::DrawArrow {
                     start: world,
                     current: world,
                 });
             }
             Tool::Text => {
-                self.selected_id = None;
+                self.selected_ids.clear();
                 self.text_edit = Some(TextEditState {
                     editing_id: None,
                     position: world,
@@ -557,10 +930,35 @@ impl CanvasApp {
     }
 
     fn on_pointer_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let screen = Vec2::new(f32::from(ev.position.x), f32::from(ev.position.y));
+        self.last_mouse_screen = screen;
+        let world = self.scene.viewport.screen_to_world(screen);
+        let shift = ev.modifiers.shift;
+        let zoom = self.scene.viewport.zoom;
+
+        // When idle in Select mode, update hover element and handle for tactile feedback.
         if self.drag.is_none() {
+            if self.tool == Tool::Select && !self.space_held {
+                let next_handle = self.hit_test_single_selection_handle(world).map(|(_, h)| h);
+                let next_hover = if next_handle.is_some() {
+                    None
+                } else {
+                    let tol = 8.0 / zoom.max(0.25);
+                    hit_test_scene(&self.scene, world, tol)
+                };
+                if next_handle != self.hovered_handle || next_hover != self.hovered_id {
+                    self.hovered_handle = next_handle;
+                    self.hovered_id = next_hover;
+                    cx.notify();
+                }
+            } else if self.hovered_id.is_some() || self.hovered_handle.is_some() {
+                self.hovered_id = None;
+                self.hovered_handle = None;
+                cx.notify();
+            }
             return;
         }
-        // Cancel stale drags if the pointer was released outside the window.
+
         let button_held = matches!(
             ev.pressed_button,
             Some(MouseButton::Left | MouseButton::Middle)
@@ -571,30 +969,86 @@ impl CanvasApp {
             return;
         }
 
-        let screen = Vec2::new(f32::from(ev.position.x), f32::from(ev.position.y));
-        let world = self.scene.viewport.screen_to_world(screen);
-        let shift = ev.modifiers.shift;
-        let zoom = self.scene.viewport.zoom;
-
         match self.drag.as_mut() {
             Some(DragAction::Pan { last_screen }) => {
                 let delta = screen.sub(*last_screen);
                 self.scene.viewport.pan_by(delta);
                 *last_screen = screen;
             }
-            Some(DragAction::MoveElement {
-                id,
+            Some(DragAction::MoveSelection {
+                ids,
                 last_world,
                 moved,
                 ..
             }) => {
                 let delta = world.sub(*last_world);
                 if delta.length() > 1e-4 {
-                    if let Some(el) = self.scene.find_mut(*id) {
-                        el.translate(delta);
+                    for id in ids.iter() {
+                        if let Some(el) = self.scene.find_mut(*id) {
+                            el.translate(delta);
+                        }
                     }
                     *last_world = world;
                     *moved = true;
+                }
+            }
+            Some(DragAction::ResizeElement {
+                id,
+                handle,
+                original,
+                original_bounds,
+                changed,
+                ..
+            }) => {
+                if let Some(el) = self.scene.find_mut(*id) {
+                    match handle {
+                        Handle::ArrowStart => {
+                            if let ElementKind::Arrow { start, end, .. } = &mut el.kind {
+                                *start = if shift {
+                                    snap_angle_45(*end, world)
+                                } else {
+                                    world
+                                };
+                                *changed = true;
+                            }
+                        }
+                        Handle::ArrowEnd => {
+                            if let ElementKind::Arrow { start, end, .. } = &mut el.kind {
+                                *end = if shift {
+                                    snap_angle_45(*start, world)
+                                } else {
+                                    world
+                                };
+                                *changed = true;
+                            }
+                        }
+                        _ => {
+                            let next_bounds =
+                                apply_resize_handle(*original_bounds, *handle, world, shift);
+                            el.scale_from_bounds(original, *original_bounds, next_bounds);
+                            *changed = true;
+                        }
+                    }
+                }
+            }
+            Some(DragAction::Marquee {
+                start,
+                current,
+                additive,
+                base_selection,
+            }) => {
+                *current = world;
+                let hits = hit_test_marquee(&self.scene, Rect::from_points(*start, *current));
+                if *additive {
+                    let mut merged = base_selection.clone();
+                    for id in hits {
+                        if !merged.contains(&id) {
+                            merged.push(id);
+                        }
+                    }
+                    self.selected_ids = merged;
+                } else {
+                    self.selected_ids = hits;
                 }
             }
             Some(DragAction::DrawRect { start, current })
@@ -631,13 +1085,23 @@ impl CanvasApp {
             return;
         };
         match drag {
-            DragAction::Pan { .. } => {}
-            DragAction::MoveElement {
+            DragAction::Pan { .. } | DragAction::Marquee { .. } => {}
+            DragAction::MoveSelection {
                 moved,
                 pre_drag_snapshot,
                 ..
             } => {
                 if moved {
+                    self.history.record(pre_drag_snapshot);
+                    self.dirty = true;
+                }
+            }
+            DragAction::ResizeElement {
+                changed,
+                pre_drag_snapshot,
+                ..
+            } => {
+                if changed {
                     self.history.record(pre_drag_snapshot);
                     self.dirty = true;
                 }
@@ -649,7 +1113,10 @@ impl CanvasApp {
                     let id = self
                         .scene
                         .push_element(ElementKind::Rect { rect: r }, self.style.clone());
-                    self.selected_id = Some(id);
+                    self.selected_ids = vec![id];
+                    if !self.tool_locked {
+                        self.tool = Tool::Select;
+                    }
                     self.dirty = true;
                 }
             }
@@ -660,7 +1127,10 @@ impl CanvasApp {
                     let id = self
                         .scene
                         .push_element(ElementKind::Ellipse { rect: r }, self.style.clone());
-                    self.selected_id = Some(id);
+                    self.selected_ids = vec![id];
+                    if !self.tool_locked {
+                        self.tool = Tool::Select;
+                    }
                     self.dirty = true;
                 }
             }
@@ -670,7 +1140,7 @@ impl CanvasApp {
                     let id = self
                         .scene
                         .push_element(ElementKind::Freehand { points }, self.style.clone());
-                    self.selected_id = Some(id);
+                    self.selected_ids = vec![id];
                     self.dirty = true;
                 }
             }
@@ -685,7 +1155,10 @@ impl CanvasApp {
                         },
                         self.style.clone(),
                     );
-                    self.selected_id = Some(id);
+                    self.selected_ids = vec![id];
+                    if !self.tool_locked {
+                        self.tool = Tool::Select;
+                    }
                     self.dirty = true;
                 }
             }
@@ -713,19 +1186,43 @@ impl CanvasApp {
         let shift = ev.keystroke.modifiers.shift;
         let alt = ev.keystroke.modifiers.alt;
 
-        // Inline text editing mode captures normal typing keys.
+        // Inline text editing mode captures typing keys and text clipboard shortcuts.
         if let Some(edit) = &mut self.text_edit {
+            if ctrl {
+                match key {
+                    "c" => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(edit.content.clone()));
+                        return;
+                    }
+                    "x" => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(edit.content.clone()));
+                        edit.content.clear();
+                        cx.notify();
+                        return;
+                    }
+                    "v" => {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                            let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+                            edit.content.push_str(&clean);
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "enter" => {
+                        self.commit_text_edit();
+                        cx.notify();
+                        return;
+                    }
+                    _ => return,
+                }
+            }
             if key == "escape" {
                 self.commit_text_edit();
                 cx.notify();
                 return;
             }
             if key == "enter" {
-                if ctrl {
-                    self.commit_text_edit();
-                } else {
-                    edit.content.push('\n');
-                }
+                edit.content.push('\n');
                 cx.notify();
                 return;
             }
@@ -739,7 +1236,7 @@ impl CanvasApp {
                 cx.notify();
                 return;
             }
-            if !ctrl && !alt {
+            if !alt {
                 if let Some(ch) = &ev.keystroke.key_char {
                     if !ch.chars().any(|c| c.is_control()) {
                         edit.content.push_str(ch);
@@ -767,6 +1264,11 @@ impl CanvasApp {
         // Ctrl/Cmd shortcuts
         if ctrl {
             match key {
+                "c" => self.copy_selected(cx),
+                "x" => self.cut_selected(cx),
+                "v" => self.paste_from_clipboard(cx),
+                "d" => self.duplicate_selected(cx),
+                "a" => self.select_all(cx),
                 "z" if shift => self.redo(cx),
                 "z" => self.undo(cx),
                 "y" => self.redo(cx),
@@ -785,6 +1287,7 @@ impl CanvasApp {
             return;
         }
 
+        let nudge = if shift { 10.0 } else { 1.0 };
         match key {
             "v" | "1" => self.set_tool(Tool::Select, cx),
             "r" | "2" => self.set_tool(Tool::Rect, cx),
@@ -792,25 +1295,30 @@ impl CanvasApp {
             "p" | "4" => self.set_tool(Tool::Freehand, cx),
             "a" | "5" => self.set_tool(Tool::Arrow, cx),
             "t" | "6" => self.set_tool(Tool::Text, cx),
+            "q" | "l" => self.toggle_tool_lock(cx),
+            "]" => self.bring_selected_to_front(cx),
+            "[" => self.send_selected_to_back(cx),
             "escape" => {
                 if self.drag.is_some() {
                     self.drag = None;
                 } else {
-                    self.selected_id = None;
+                    self.selected_ids.clear();
                     self.tool = Tool::Select;
                 }
                 cx.notify();
             }
-            "delete" | "backspace" => {
-                self.delete_selected(cx);
-            }
+            "delete" | "backspace" => self.delete_selected(cx),
             "enter" => {
-                if let Some(id) = self.selected_id
-                    && self.begin_text_edit_existing(id)
+                if self.selected_ids.len() == 1
+                    && self.begin_text_edit_existing(self.selected_ids[0])
                 {
                     cx.notify();
                 }
             }
+            "left" => self.nudge_selected(-nudge, 0.0, cx),
+            "right" => self.nudge_selected(nudge, 0.0, cx),
+            "up" => self.nudge_selected(0.0, -nudge, cx),
+            "down" => self.nudge_selected(0.0, nudge, cx),
             "+" | "=" => self.zoom_by(1.2, None, cx),
             "-" | "_" => self.zoom_by(1.0 / 1.2, None, cx),
             "0" => self.reset_view(cx),
@@ -825,17 +1333,32 @@ impl CanvasApp {
         }
     }
 
+    fn handle_cursor(handle: Handle) -> CursorStyle {
+        match handle {
+            Handle::TopLeft | Handle::BottomRight => CursorStyle::ResizeUpRightDownLeft,
+            Handle::TopRight | Handle::BottomLeft => CursorStyle::ResizeUpLeftDownRight,
+            Handle::Left | Handle::Right => CursorStyle::ResizeLeftRight,
+            Handle::Top | Handle::Bottom => CursorStyle::ResizeUpDown,
+            Handle::ArrowStart | Handle::ArrowEnd => CursorStyle::Crosshair,
+        }
+    }
+
     fn current_cursor(&self) -> CursorStyle {
         if matches!(self.drag, Some(DragAction::Pan { .. })) {
             return CursorStyle::ClosedHand;
+        }
+        if let Some(DragAction::ResizeElement { handle, .. }) = self.drag {
+            return Self::handle_cursor(handle);
         }
         if self.space_held {
             return CursorStyle::OpenHand;
         }
         match self.tool {
             Tool::Select => {
-                if matches!(self.drag, Some(DragAction::MoveElement { .. })) {
+                if matches!(self.drag, Some(DragAction::MoveSelection { .. })) {
                     CursorStyle::ClosedHand
+                } else if let Some(h) = self.hovered_handle {
+                    Self::handle_cursor(h)
                 } else {
                     CursorStyle::Arrow
                 }
@@ -862,7 +1385,9 @@ impl Render for CanvasApp {
         let snapshot = RenderSnapshot {
             viewport: self.scene.viewport,
             elements: self.scene.elements.clone(),
-            selected_id: self.selected_id,
+            selected_ids: self.selected_ids.clone(),
+            hovered_id: self.hovered_id,
+            marquee: self.current_marquee(),
             draft: self.current_draft(),
             active_text: self.text_edit.as_ref().map(|t| ActiveTextRender {
                 editing_id: t.editing_id,
@@ -927,14 +1452,15 @@ impl Render for CanvasApp {
                     }))
                     .child(canvas_layer(snapshot)),
             )
-            // Subtle empty-state hint
             .when(self.scene.elements.is_empty() && !self.is_editing_text(), |d| {
                 d.child(ui::render_empty_hint(&theme))
             })
-            // Floating HUD overlays
             .child(ui::render_file_badge(self, &theme))
             .child(ui::render_toolbar(self, &theme, cx))
             .child(ui::render_actions(self, &theme, cx))
+            .when(!self.selected_ids.is_empty() && !self.is_editing_text(), |d| {
+                d.child(ui::render_selection_bar(self, &theme, cx))
+            })
             .child(ui::render_style_bar(self, &theme, cx))
             .child(ui::render_zoom_bar(self, &theme, cx))
             .when_some(self.active_toast().cloned(), |d, toast| {

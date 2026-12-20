@@ -4,10 +4,15 @@ use gpui::{
 };
 
 use crate::geometry::{Rect, Vec2, Viewport};
+use crate::hit_test::handle_positions;
 use crate::io::arrowhead_points;
 use crate::scene::{
     Element, ElementKind, Style, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, parse_hex_rgb,
 };
+
+pub fn selection_pad_world(vp: Viewport) -> f32 {
+    8.0 / vp.zoom.max(0.25)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CanvasTheme {
@@ -24,6 +29,8 @@ pub struct CanvasTheme {
     pub text_muted: Hsla,
     pub accent: Hsla,
     pub selection: Hsla,
+    pub marquee_fill: Hsla,
+    pub hover_outline: Hsla,
 }
 
 impl CanvasTheme {
@@ -32,44 +39,47 @@ impl CanvasTheme {
             dark: true,
             bg_hex: "#16171b",
             bg: rgb(0x16171b).into(),
-            grid_dot: rgb(0x3a3f4b).alpha(0.65).into(),
-            origin_axis: rgb(0x60a5fa).alpha(0.28).into(),
-            panel_bg: rgb(0x202229).alpha(0.94).into(),
-            panel_border: rgb(0x343844).into(),
-            surface_hover: rgb(0x2c303a).into(),
-            surface_active: rgb(0x3b82f6).alpha(0.22).into(),
-            text: rgb(0xe6e9f0).into(),
-            text_muted: rgb(0x939ab0).into(),
+            grid_dot: rgb(0x3a3f4b).alpha(0.55).into(),
+            origin_axis: rgb(0x60a5fa).alpha(0.26).into(),
+            panel_bg: rgb(0x202229).alpha(0.95).into(),
+            panel_border: rgb(0x363a47).into(),
+            surface_hover: rgb(0x2e323d).into(),
+            surface_active: rgb(0x60a5fa).alpha(0.22).into(),
+            text: rgb(0xecedf2).into(),
+            text_muted: rgb(0x959cb2).into(),
             accent: rgb(0x60a5fa).into(),
             selection: rgb(0x60a5fa).into(),
+            marquee_fill: rgb(0x60a5fa).alpha(0.14).into(),
+            hover_outline: rgb(0x60a5fa).alpha(0.42).into(),
         }
     }
 
     pub fn light() -> Self {
         Self {
             dark: false,
-            bg_hex: "#f8f9fb",
-            bg: rgb(0xf8f9fb).into(),
-            grid_dot: rgb(0xcbd5e1).alpha(0.85).into(),
-            origin_axis: rgb(0x2563eb).alpha(0.25).into(),
-            panel_bg: rgb(0xffffff).alpha(0.95).into(),
-            panel_border: rgb(0xe2e8f0).into(),
+            bg_hex: "#fcfcfd",
+            bg: rgb(0xfcfcfd).into(),
+            grid_dot: rgb(0xd0d7e2).alpha(0.85).into(),
+            origin_axis: rgb(0x2563eb).alpha(0.22).into(),
+            panel_bg: rgb(0xffffff).alpha(0.96).into(),
+            panel_border: rgb(0xe4e7ee).into(),
             surface_hover: rgb(0xf1f5f9).into(),
-            surface_active: rgb(0x2563eb).alpha(0.14).into(),
-            text: rgb(0x0f172a).into(),
-            text_muted: rgb(0x64748b).into(),
-            accent: rgb(0x2563eb).into(),
-            selection: rgb(0x2563eb).into(),
+            surface_active: rgb(0x6965db).alpha(0.13).into(),
+            text: rgb(0x1b1b1f).into(),
+            text_muted: rgb(0x6b7280).into(),
+            accent: rgb(0x5b57d1).into(),
+            selection: rgb(0x5b57d1).into(),
+            marquee_fill: rgb(0x5b57d1).alpha(0.10).into(),
+            hover_outline: rgb(0x5b57d1).alpha(0.38).into(),
         }
     }
 }
 
 pub fn stroke_hsla(hex: &str, theme: &CanvasTheme) -> Hsla {
     let val = parse_hex_rgb(hex);
-    // Keep default "Ink" legible when toggling between dark and light backgrounds.
     if !theme.dark && val == 0xe6e9f0 {
-        rgb(0x1e293b).into()
-    } else if theme.dark && val == 0x1e293b {
+        rgb(0x1e1e1e).into()
+    } else if theme.dark && (val == 0x1e293b || val == 0x1e1e1e) {
         rgb(0xe6e9f0).into()
     } else {
         rgb(val).into()
@@ -87,7 +97,9 @@ pub struct ActiveTextRender {
 pub struct RenderSnapshot {
     pub viewport: Viewport,
     pub elements: Vec<Element>,
-    pub selected_id: Option<u64>,
+    pub selected_ids: Vec<u64>,
+    pub hovered_id: Option<u64>,
+    pub marquee: Option<Rect>,
     pub draft: Option<Element>,
     pub active_text: Option<ActiveTextRender>,
     pub theme: CanvasTheme,
@@ -103,11 +115,12 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
             // Background fill
             window.paint_quad(fill(bounds, theme.bg));
 
-            // Dot grid + origin marker
+            // Adaptive dot grid + subtle origin crosshair
             paint_dot_grid(bounds, vp, &theme, window);
 
-            // Committed elements (skip the text element currently being inline-edited)
             let editing_id = snapshot.active_text.as_ref().and_then(|t| t.editing_id);
+
+            // Committed elements
             for el in &snapshot.elements {
                 if editing_id == Some(el.id) {
                     continue;
@@ -115,17 +128,37 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
                 paint_element(el, vp, &theme, window, cx);
             }
 
+            // Subtle hover affordance (tldraw/Excalidraw tactile feel)
+            if let Some(hid) = snapshot.hovered_id
+                && !snapshot.selected_ids.contains(&hid)
+                && editing_id != Some(hid)
+                && let Some(el) = snapshot.elements.iter().find(|e| e.id == hid)
+            {
+                paint_hover_outline(el, vp, &theme, window);
+            }
+
             // Draft shape/stroke preview
             if let Some(draft) = &snapshot.draft {
                 paint_element(draft, vp, &theme, window, cx);
             }
 
-            // Selection highlight frame
-            if let Some(sel_id) = snapshot.selected_id
-                && editing_id != Some(sel_id)
-                && let Some(el) = snapshot.elements.iter().find(|e| e.id == sel_id)
-            {
-                paint_selection_box(el, vp, &theme, window);
+            // Selection outlines + handles
+            paint_selection(&snapshot.elements, &snapshot.selected_ids, editing_id, vp, &theme, window);
+
+            // Marquee drag box
+            if let Some(m) = snapshot.marquee {
+                let r = m.normalized();
+                let tl = vp.world_to_screen(Vec2::new(r.x, r.y));
+                let w = r.w * vp.zoom;
+                let h = r.h * vp.zoom;
+                window.paint_quad(quad(
+                    Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
+                    px(2.0),
+                    theme.marquee_fill,
+                    px(1.25),
+                    theme.selection,
+                    Default::default(),
+                ));
             }
 
             // Active inline text editor
@@ -137,11 +170,11 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
 }
 
 fn paint_dot_grid(bounds: Bounds<Pixels>, vp: Viewport, theme: &CanvasTheme, window: &mut Window) {
-    let mut step_world = 32.0_f32;
+    let mut step_world = 28.0_f32;
     while step_world * vp.zoom < 18.0 {
         step_world *= 2.0;
     }
-    while step_world * vp.zoom > 96.0 {
+    while step_world * vp.zoom > 88.0 {
         step_world *= 0.5;
     }
 
@@ -158,12 +191,11 @@ fn paint_dot_grid(bounds: Bounds<Pixels>, vp: Viewport, theme: &CanvasTheme, win
     let start_y = (world_min.y / step_world).floor() as i64;
     let end_y = (world_max.y / step_world).ceil() as i64;
 
-    // Guard against absurd counts on huge screens or extreme zoom.
     if (end_x - start_x) * (end_y - start_y) > 8000 {
         return;
     }
 
-    let dot_size = (2.0 * vp.zoom.sqrt()).clamp(1.5, 3.0);
+    let dot_size = (2.0 * vp.zoom.sqrt()).clamp(1.5, 2.75);
     let half = dot_size * 0.5;
     let corner = px(half);
 
@@ -185,9 +217,8 @@ fn paint_dot_grid(bounds: Bounds<Pixels>, vp: Viewport, theme: &CanvasTheme, win
         }
     }
 
-    // Subtle origin crosshair at world (0, 0)
     let origin = vp.world_to_screen(Vec2::ZERO);
-    let arm = 12.0;
+    let arm = 10.0;
     if origin.x >= left - arm
         && origin.x <= right + arm
         && origin.y >= top - arm
@@ -210,6 +241,49 @@ fn paint_dot_grid(bounds: Bounds<Pixels>, vp: Viewport, theme: &CanvasTheme, win
     }
 }
 
+/// Simple deterministic hash-noise in [-1.0, 1.0] so rough strokes never flicker.
+fn jitter(seed: u64, step: u64) -> f32 {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ step.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    ((x as f64 / u64::MAX as f64) * 2.0 - 1.0) as f32
+}
+
+fn add_rough_line(
+    builder: &mut PathBuilder,
+    a: Vec2,
+    b: Vec2,
+    vp: Viewport,
+    seed: u64,
+    amp: f32,
+) {
+    let len = a.distance(b);
+    let seg_amp = amp.min(len * 0.045);
+    let mid = Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let inv = if len > 1e-3 { 1.0 / len } else { 0.0 };
+    let nx = -dy * inv;
+    let ny = dx * inv;
+
+    let ctrl = Vec2::new(
+        mid.x + nx * jitter(seed, 1) * seg_amp * 1.4,
+        mid.y + ny * jitter(seed, 2) * seg_amp * 1.4,
+    );
+    let sa = vp.world_to_screen(Vec2::new(
+        a.x + jitter(seed, 3) * seg_amp * 0.6,
+        a.y + jitter(seed, 4) * seg_amp * 0.6,
+    ));
+    let sc = vp.world_to_screen(ctrl);
+    let sb = vp.world_to_screen(Vec2::new(
+        b.x + jitter(seed, 5) * seg_amp * 0.6,
+        b.y + jitter(seed, 6) * seg_amp * 0.6,
+    ));
+    builder.move_to(point(px(sa.x), px(sa.y)));
+    builder.curve_to(point(px(sb.x), px(sb.y)), point(px(sc.x), px(sc.y)));
+}
+
 fn paint_element(
     el: &Element,
     vp: Viewport,
@@ -219,10 +293,12 @@ fn paint_element(
 ) {
     let color = stroke_hsla(&el.style.stroke_color, theme);
     let fill_color = Hsla {
-        a: color.a * 0.2,
+        a: color.a * if theme.dark { 0.22 } else { 0.16 },
         ..color
     };
     let sw = (el.style.stroke_width * vp.zoom).max(1.0);
+    let rough = el.style.rough;
+    let seed = el.id.wrapping_add(17);
 
     match &el.kind {
         ElementKind::Rect { rect } => {
@@ -230,19 +306,63 @@ fn paint_element(
             let tl = vp.world_to_screen(Vec2::new(r.x, r.y));
             let w = r.w * vp.zoom;
             let h = r.h * vp.zoom;
-            let radius = (6.0 * vp.zoom).min(w.min(h) * 0.5).max(0.0);
-            window.paint_quad(quad(
-                Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
-                px(radius),
+            let radius = (8.0 * vp.zoom).min(w.min(h) * 0.5).max(0.0);
+
+            if rough && r.w > 2.0 && r.h > 2.0 {
                 if el.style.filled {
-                    fill_color
-                } else {
-                    gpui::transparent_black()
-                },
-                px(sw),
-                color,
-                Default::default(),
-            ));
+                    window.paint_quad(quad(
+                        Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
+                        px(radius),
+                        fill_color,
+                        px(0.0),
+                        gpui::transparent_black(),
+                        Default::default(),
+                    ));
+                }
+                let amp = 2.4;
+                let pts = [
+                    Vec2::new(r.left(), r.top()),
+                    Vec2::new(r.right(), r.top()),
+                    Vec2::new(r.right(), r.bottom()),
+                    Vec2::new(r.left(), r.bottom()),
+                ];
+                for pass in 0..2_u64 {
+                    let mut builder = stroke_builder(if pass == 0 { sw } else { (sw * 0.65).max(0.8) });
+                    for i in 0..4 {
+                        let a = pts[i];
+                        let b = pts[(i + 1) % 4];
+                        add_rough_line(
+                            &mut builder,
+                            a,
+                            b,
+                            vp,
+                            seed.wrapping_add(pass * 97 + i as u64 * 13),
+                            amp,
+                        );
+                    }
+                    if let Ok(path) = builder.build() {
+                        let c = if pass == 0 {
+                            color
+                        } else {
+                            Hsla { a: color.a * 0.55, ..color }
+                        };
+                        window.paint_path(path, c);
+                    }
+                }
+            } else {
+                window.paint_quad(quad(
+                    Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
+                    px(radius),
+                    if el.style.filled {
+                        fill_color
+                    } else {
+                        gpui::transparent_black()
+                    },
+                    px(sw),
+                    color,
+                    Default::default(),
+                ));
+            }
         }
         ElementKind::Ellipse { rect } => {
             let r = rect.normalized();
@@ -251,15 +371,30 @@ fn paint_element(
             }
             if el.style.filled {
                 let mut builder = PathBuilder::fill();
-                add_ellipse_path(&mut builder, r, vp);
+                add_ellipse_path(&mut builder, r, vp, None);
                 if let Ok(path) = builder.build() {
                     window.paint_path(path, fill_color);
                 }
             }
-            let mut builder = stroke_builder(sw);
-            add_ellipse_path(&mut builder, r, vp);
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
+            if rough {
+                for pass in 0..2_u64 {
+                    let mut builder = stroke_builder(if pass == 0 { sw } else { (sw * 0.65).max(0.8) });
+                    add_ellipse_path(&mut builder, r, vp, Some(seed.wrapping_add(pass * 53)));
+                    if let Ok(path) = builder.build() {
+                        let c = if pass == 0 {
+                            color
+                        } else {
+                            Hsla { a: color.a * 0.55, ..color }
+                        };
+                        window.paint_path(path, c);
+                    }
+                }
+            } else {
+                let mut builder = stroke_builder(sw);
+                add_ellipse_path(&mut builder, r, vp, None);
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
             }
         }
         ElementKind::Freehand { points } => {
@@ -308,18 +443,34 @@ fn paint_element(
             if s.distance(e) < 0.5 {
                 return;
             }
-            let mut builder = stroke_builder(sw);
-            builder.move_to(point(px(s.x), px(s.y)));
-            builder.line_to(point(px(e.x), px(e.y)));
-            if *arrowhead && let Some((p1, p2)) = arrowhead_points(*start, *end, el.style.stroke_width) {
-                let sp1 = vp.world_to_screen(p1);
-                let sp2 = vp.world_to_screen(p2);
-                builder.move_to(point(px(sp1.x), px(sp1.y)));
+            if rough {
+                let mut builder = stroke_builder(sw);
+                add_rough_line(&mut builder, *start, *end, vp, seed, 2.2);
+                if *arrowhead
+                    && let Some((p1, p2)) = arrowhead_points(*start, *end, el.style.stroke_width)
+                {
+                    add_rough_line(&mut builder, p1, *end, vp, seed.wrapping_add(11), 1.0);
+                    add_rough_line(&mut builder, p2, *end, vp, seed.wrapping_add(23), 1.0);
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            } else {
+                let mut builder = stroke_builder(sw);
+                builder.move_to(point(px(s.x), px(s.y)));
                 builder.line_to(point(px(e.x), px(e.y)));
-                builder.line_to(point(px(sp2.x), px(sp2.y)));
-            }
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
+                if *arrowhead
+                    && let Some((p1, p2)) = arrowhead_points(*start, *end, el.style.stroke_width)
+                {
+                    let sp1 = vp.world_to_screen(p1);
+                    let sp2 = vp.world_to_screen(p2);
+                    builder.move_to(point(px(sp1.x), px(sp1.y)));
+                    builder.line_to(point(px(e.x), px(e.y)));
+                    builder.line_to(point(px(sp2.x), px(sp2.y)));
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
             }
         }
         ElementKind::Text {
@@ -341,12 +492,31 @@ fn stroke_builder(width: f32) -> PathBuilder {
     }))
 }
 
-fn add_ellipse_path(builder: &mut PathBuilder, rect: Rect, vp: Viewport) {
+fn add_ellipse_path(builder: &mut PathBuilder, rect: Rect, vp: Viewport, rough_seed: Option<u64>) {
     let r = rect.normalized();
     let cx = r.x + r.w * 0.5;
     let cy = r.y + r.h * 0.5;
     let rx = r.w * 0.5;
     let ry = r.h * 0.5;
+
+    if let Some(seed) = rough_seed {
+        let segs = 28;
+        let amp = 0.032;
+        for i in 0..=segs {
+            let t = i as f32 / segs as f32;
+            let angle = t * std::f32::consts::TAU;
+            let w_rx = rx * (1.0 + jitter(seed, i as u64 * 2) * amp);
+            let w_ry = ry * (1.0 + jitter(seed, i as u64 * 2 + 1) * amp);
+            let s = vp.world_to_screen(Vec2::new(cx + angle.cos() * w_rx, cy + angle.sin() * w_ry));
+            if i == 0 {
+                builder.move_to(point(px(s.x), px(s.y)));
+            } else {
+                builder.line_to(point(px(s.x), px(s.y)));
+            }
+        }
+        return;
+    }
+
     let k = 0.552_284_7_f32;
     let ox = rx * k;
     let oy = ry * k;
@@ -374,7 +544,8 @@ fn paint_multiline_text(
     cx: &mut App,
 ) {
     let font_size = px((font_size_world * vp.zoom).clamp(6.0, 220.0));
-    let line_height = px((font_size_world * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE) * vp.zoom).clamp(8.0, 280.0));
+    let line_height =
+        px((font_size_world * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE) * vp.zoom).clamp(8.0, 280.0));
     let text_font = font("sans-serif");
     let origin = vp.world_to_screen(position);
 
@@ -394,7 +565,14 @@ fn paint_multiline_text(
             .text_system()
             .shape_line(line_str.to_string().into(), font_size, &[run], None);
         let y = px(origin.y) + line_height * i as f32;
-        let _ = shaped.paint(point(px(origin.x), y), line_height, TextAlign::Left, None, window, cx);
+        let _ = shaped.paint(
+            point(px(origin.x), y),
+            line_height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
     }
 }
 
@@ -407,7 +585,8 @@ fn paint_active_text(
 ) {
     let color = stroke_hsla(&text.style.stroke_color, theme);
     let font_size = px((text.font_size * vp.zoom).clamp(8.0, 220.0));
-    let line_height = px((text.font_size * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE) * vp.zoom).clamp(10.0, 280.0));
+    let line_height =
+        px((text.font_size * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE) * vp.zoom).clamp(10.0, 280.0));
     let origin = vp.world_to_screen(text.position);
     let text_font = font("sans-serif");
 
@@ -417,7 +596,6 @@ fn paint_active_text(
     let last_idx = lines.len().saturating_sub(1);
     let caret_y = px(origin.y) + line_height * last_idx as f32;
 
-    // Shape each line once to measure box width and find the caret position on the last line.
     let mut shaped_lines = Vec::with_capacity(lines.len());
     for (i, line_str) in lines.iter().enumerate() {
         if line_str.is_empty() {
@@ -449,7 +627,7 @@ fn paint_active_text(
             point(px(origin.x - pad), px(origin.y - 4.0)),
             size(px(max_w + pad * 2.0), box_h),
         ),
-        px(4.0),
+        px(6.0),
         Hsla {
             a: 0.08,
             ..theme.selection
@@ -462,23 +640,125 @@ fn paint_active_text(
     for (i, shaped_opt) in shaped_lines.into_iter().enumerate() {
         if let Some(shaped) = shaped_opt {
             let y = px(origin.y) + line_height * i as f32;
-            let _ = shaped.paint(point(px(origin.x), y), line_height, TextAlign::Left, None, window, cx);
+            let _ = shaped.paint(
+                point(px(origin.x), y),
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
     }
 
-    // Caret
     window.paint_quad(fill(
-        Bounds::new(point(caret_x + px(1.0), caret_y + px(2.0)), size(px(2.0), line_height - px(4.0))),
+        Bounds::new(
+            point(caret_x + px(1.0), caret_y + px(2.0)),
+            size(px(2.0), line_height - px(4.0)),
+        ),
         theme.selection,
     ));
 }
 
-fn paint_selection_box(el: &Element, vp: Viewport, theme: &CanvasTheme, window: &mut Window) {
-    let pad_world = 8.0 / vp.zoom.max(0.25);
-    let b = el.bounds().expand(pad_world);
+fn paint_hover_outline(el: &Element, vp: Viewport, theme: &CanvasTheme, window: &mut Window) {
+    let pad = selection_pad_world(vp) * 0.65;
+    let b = el.bounds().expand(pad);
+    let tl = vp.world_to_screen(Vec2::new(b.left(), b.top()));
+    let w = b.w * vp.zoom;
+    let h = b.h * vp.zoom;
+    window.paint_quad(quad(
+        Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
+        px(4.0),
+        gpui::transparent_black(),
+        px(1.25),
+        theme.hover_outline,
+        Default::default(),
+    ));
+}
+
+fn paint_selection(
+    elements: &[Element],
+    selected_ids: &[u64],
+    editing_id: Option<u64>,
+    vp: Viewport,
+    theme: &CanvasTheme,
+    window: &mut Window,
+) {
+    let visible: Vec<&Element> = elements
+        .iter()
+        .filter(|e| selected_ids.contains(&e.id) && editing_id != Some(e.id))
+        .collect();
+
+    if visible.is_empty() {
+        return;
+    }
+
+    let pad_world = selection_pad_world(vp);
+    let handle_fill: Hsla = if theme.dark {
+        rgb(0x1d1f26).into()
+    } else {
+        rgb(0xffffff).into()
+    };
+
+    if visible.len() == 1 {
+        let el = visible[0];
+        let is_arrow = matches!(el.kind, ElementKind::Arrow { .. });
+        if !is_arrow {
+            let b = el.bounds().expand(pad_world);
+            let tl = vp.world_to_screen(Vec2::new(b.left(), b.top()));
+            let w = b.w * vp.zoom;
+            let h = b.h * vp.zoom;
+            window.paint_quad(quad(
+                Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
+                px(3.0),
+                gpui::transparent_black(),
+                px(1.5),
+                theme.selection,
+                Default::default(),
+            ));
+        }
+        // Interactive handles
+        let hs = if is_arrow { 10.0 } else { 8.0 };
+        let half = hs * 0.5;
+        let radius = if is_arrow { half } else { 2.5 };
+        for (_, pos) in handle_positions(el, pad_world) {
+            let sp = vp.world_to_screen(pos);
+            window.paint_quad(quad(
+                Bounds::new(point(px(sp.x - half), px(sp.y - half)), size(px(hs), px(hs))),
+                px(radius),
+                handle_fill,
+                px(1.75),
+                theme.selection,
+                Default::default(),
+            ));
+        }
+        return;
+    }
+
+    // Multi-selection: light per-item outline + dashed group bounding box.
+    let mut union = visible[0].bounds();
+    for el in &visible {
+        union = union.union(el.bounds());
+        let b = el.bounds().expand(pad_world * 0.5);
+        let tl = vp.world_to_screen(Vec2::new(b.left(), b.top()));
+        let w = b.w * vp.zoom;
+        let h = b.h * vp.zoom;
+        window.paint_quad(quad(
+            Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
+            px(3.0),
+            gpui::transparent_black(),
+            px(1.0),
+            Hsla {
+                a: 0.45,
+                ..theme.selection
+            },
+            Default::default(),
+        ));
+    }
+
+    let b = union.expand(pad_world);
     let tl = vp.world_to_screen(Vec2::new(b.left(), b.top()));
     let br = vp.world_to_screen(Vec2::new(b.right(), b.bottom()));
-
     let mut builder = PathBuilder::stroke(px(1.5)).dash_array(&[px(5.0), px(4.0)]);
     builder.move_to(point(px(tl.x), px(tl.y)));
     builder.line_to(point(px(br.x), px(tl.y)));
@@ -487,19 +767,5 @@ fn paint_selection_box(el: &Element, vp: Viewport, theme: &CanvasTheme, window: 
     builder.close();
     if let Ok(path) = builder.build() {
         window.paint_path(path, theme.selection);
-    }
-
-    // Corner handles (visual indicators)
-    let hs = 7.0;
-    let half = hs * 0.5;
-    for (cx, cy) in [(tl.x, tl.y), (br.x, tl.y), (br.x, br.y), (tl.x, br.y)] {
-        window.paint_quad(quad(
-            Bounds::new(point(px(cx - half), px(cy - half)), size(px(hs), px(hs))),
-            px(2.0),
-            theme.panel_bg,
-            px(1.5),
-            theme.selection,
-            Default::default(),
-        ));
     }
 }

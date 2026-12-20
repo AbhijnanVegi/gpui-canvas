@@ -1,6 +1,7 @@
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, rgb,
+    Bounds, Context, FontWeight, Hsla, InteractiveElement, IntoElement, LineCap, LineJoin,
+    ParentElement, PathBuilder, PathStyle, StatefulInteractiveElement, StrokeOptions, Styled,
+    canvas, div, point, prelude::FluentBuilder as _, px, quad, rgb, size,
 };
 
 use crate::app::{CanvasApp, Toast, file_name};
@@ -31,13 +32,13 @@ pub fn render_empty_hint(theme: &CanvasTheme) -> impl IntoElement {
                     div()
                         .text_sm()
                         .text_color(theme.text_muted)
-                        .child("Pick a tool (V, R, E, P, A, T) and click or drag to draw"),
+                        .child("Draw shapes, double-click for text, drag on canvas to select"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child("Scroll or Space+drag to pan · Ctrl+scroll to zoom · Ctrl+S save · Ctrl+E SVG"),
+                        .child("Ctrl+C/V/D copy·paste·dup · Space+drag pan · Ctrl+scroll zoom · Q lock tool"),
                 ),
         )
 }
@@ -76,13 +77,43 @@ pub fn render_toolbar(
     cx: &mut Context<CanvasApp>,
 ) -> impl IntoElement {
     let active_tool = app.tool;
+    let locked = app.tool_locked;
     let panel = floating_pill(theme)
         .p_1()
         .flex()
         .items_center()
-        .gap_1()
+        .gap_0p5()
+        .child(
+            div()
+                .id("tool-lock")
+                .px_2()
+                .py_1p5()
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1()
+                .bg(if locked {
+                    theme.surface_active
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(!locked, |el| el.hover(|s| s.bg(theme.surface_hover)))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_tool_lock(cx);
+                }))
+                .child(lock_icon(
+                    locked,
+                    if locked { theme.accent } else { theme.text_muted },
+                )),
+        )
+        .child(separator(theme))
         .children(Tool::ALL.into_iter().map(|tool| {
             let is_active = tool == active_tool;
+            let icon_color = if is_active { theme.accent } else { theme.text };
             div()
                 .id(("tool", tool as usize))
                 .px_2p5()
@@ -97,7 +128,7 @@ pub fn render_toolbar(
                 } else {
                     gpui::transparent_black()
                 })
-                .text_color(if is_active { theme.accent } else { theme.text })
+                .text_color(icon_color)
                 .when(!is_active, |el| el.hover(|s| s.bg(theme.surface_hover)))
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -105,6 +136,7 @@ pub fn render_toolbar(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_tool(tool, cx);
                 }))
+                .child(tool_icon(tool, icon_color))
                 .child(
                     div()
                         .text_xs()
@@ -123,6 +155,7 @@ pub fn render_toolbar(
                         } else {
                             theme.text_muted
                         })
+                        .opacity(0.8)
                         .child(tool.shortcut()),
                 )
         }));
@@ -135,6 +168,79 @@ pub fn render_toolbar(
         .flex()
         .justify_center()
         .child(panel)
+}
+
+pub fn render_selection_bar(
+    app: &CanvasApp,
+    theme: &CanvasTheme,
+    cx: &mut Context<CanvasApp>,
+) -> impl IntoElement {
+    let count = app.selected_ids.len();
+    let label = if count == 1 {
+        "1 selected".to_string()
+    } else {
+        format!("{count} selected")
+    };
+
+    let bar = floating_pill(theme)
+        .px_1p5()
+        .py_1()
+        .flex()
+        .items_center()
+        .gap_0p5()
+        .child(
+            div()
+                .px_2()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_muted)
+                .child(label),
+        )
+        .child(separator(theme))
+        .child(action_btn("sel-copy", "Copy", true, theme, cx, |this, cx| {
+            this.copy_selected(cx);
+        }))
+        .child(action_btn("sel-cut", "Cut", true, theme, cx, |this, cx| {
+            this.cut_selected(cx);
+        }))
+        .child(action_btn("sel-dup", "Dup", true, theme, cx, |this, cx| {
+            this.duplicate_selected(cx);
+        }))
+        .child(separator(theme))
+        .child(action_btn("sel-front", "Front", true, theme, cx, |this, cx| {
+            this.bring_selected_to_front(cx);
+        }))
+        .child(action_btn("sel-back", "Back", true, theme, cx, |this, cx| {
+            this.send_selected_to_back(cx);
+        }))
+        .child(separator(theme))
+        .child(
+            div()
+                .id("sel-del")
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(rgb(0xf87171))
+                .hover(|s| s.bg(rgb(0xef4444).alpha(0.14)))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.delete_selected(cx);
+                }))
+                .child("Delete"),
+        );
+
+    div()
+        .absolute()
+        .top(px(62.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(bar)
 }
 
 pub fn render_actions(
@@ -153,12 +259,16 @@ pub fn render_actions(
         .p_1()
         .flex()
         .items_center()
-        .gap_1()
+        .gap_0p5()
         .child(action_btn("btn-undo", "Undo", can_undo, theme, cx, |this, cx| {
             this.undo(cx);
         }))
         .child(action_btn("btn-redo", "Redo", can_redo, theme, cx, |this, cx| {
             this.redo(cx);
+        }))
+        .child(separator(theme))
+        .child(action_btn("btn-paste", "Paste", true, theme, cx, |this, cx| {
+            this.paste_from_clipboard(cx);
         }))
         .child(separator(theme))
         .child(action_btn("btn-save", "Save", true, theme, cx, |this, cx| {
@@ -184,6 +294,7 @@ pub fn render_style_bar(
     let active_rgb = parse_hex_rgb(&app.style.stroke_color);
     let active_width = app.style.stroke_width;
     let filled = app.style.filled;
+    let rough = app.style.rough;
     let show_arrow_toggle = app.tool == Tool::Arrow || app.selected_is_arrow();
     let arrowhead = app.active_arrowhead();
 
@@ -263,61 +374,32 @@ pub fn render_style_bar(
         )
         .child(separator(theme))
         // Fill toggle
-        .child(
-            div()
-                .id("toggle-fill")
-                .px_2()
-                .py_0p5()
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .text_xs()
-                .bg(if filled {
-                    theme.surface_active
-                } else {
-                    gpui::transparent_black()
-                })
-                .text_color(if filled {
-                    theme.accent
-                } else {
-                    theme.text_muted
-                })
-                .when(!filled, |el| el.hover(|s| s.bg(theme.surface_hover)))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_fill(cx);
-                }))
-                .child(if filled { "Fill: On" } else { "Fill: Off" }),
-        )
+        .child(style_toggle(
+            "toggle-fill",
+            if filled { "Fill: On" } else { "Fill: Off" },
+            filled,
+            theme,
+            cx,
+            |this, cx| this.toggle_fill(cx),
+        ))
+        // Hand-drawn / Sketch toggle
+        .child(style_toggle(
+            "toggle-rough",
+            if rough { "Sketch" } else { "Clean" },
+            rough,
+            theme,
+            cx,
+            |this, cx| this.toggle_rough(cx),
+        ))
         .when(show_arrow_toggle, |d| {
-            d.child(separator(theme)).child(
-                div()
-                    .id("toggle-arrowhead")
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .text_xs()
-                    .bg(if arrowhead {
-                        theme.surface_active
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .text_color(if arrowhead {
-                        theme.accent
-                    } else {
-                        theme.text_muted
-                    })
-                    .when(!arrowhead, |el| el.hover(|s| s.bg(theme.surface_hover)))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_arrowhead(cx);
-                    }))
-                    .child(if arrowhead { "Head: On" } else { "Line" }),
-            )
+            d.child(separator(theme)).child(style_toggle(
+                "toggle-arrowhead",
+                if arrowhead { "Head: On" } else { "Line" },
+                arrowhead,
+                theme,
+                cx,
+                |this, cx| this.toggle_arrowhead(cx),
+            ))
         })
 }
 
@@ -336,7 +418,7 @@ pub fn render_zoom_bar(
         .p_1()
         .flex()
         .items_center()
-        .gap_1()
+        .gap_0p5()
         .child(
             div()
                 .px_2()
@@ -377,17 +459,17 @@ pub fn render_zoom_bar(
 }
 
 pub fn render_toast(toast: &Toast, theme: &CanvasTheme) -> impl IntoElement {
-    let bg: gpui::Hsla = if toast.is_error {
+    let bg: Hsla = if toast.is_error {
         rgb(0x7f1d1d).alpha(0.95).into()
     } else {
         theme.panel_bg
     };
-    let border = if toast.is_error {
+    let border: Hsla = if toast.is_error {
         rgb(0xef4444).into()
     } else {
         theme.panel_border
     };
-    let text_color = if toast.is_error {
+    let text_color: Hsla = if toast.is_error {
         rgb(0xfecaca).into()
     } else {
         theme.text
@@ -404,10 +486,11 @@ pub fn render_toast(toast: &Toast, theme: &CanvasTheme) -> impl IntoElement {
             div()
                 .px_3p5()
                 .py_1p5()
-                .rounded(px(8.0))
+                .rounded(px(10.0))
                 .bg(bg)
                 .border_1()
                 .border_color(border)
+                .shadow_sm()
                 .text_xs()
                 .text_color(text_color)
                 .child(toast.message.clone()),
@@ -416,14 +499,50 @@ pub fn render_toast(toast: &Toast, theme: &CanvasTheme) -> impl IntoElement {
 
 fn floating_pill(theme: &CanvasTheme) -> gpui::Div {
     div()
-        .rounded(px(10.0))
+        .rounded(px(12.0))
         .bg(theme.panel_bg)
         .border_1()
         .border_color(theme.panel_border)
+        .shadow_md()
 }
 
 fn separator(theme: &CanvasTheme) -> gpui::Div {
     div().w(px(1.0)).h(px(18.0)).mx_0p5().bg(theme.panel_border)
+}
+
+fn style_toggle(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    theme: &CanvasTheme,
+    cx: &mut Context<CanvasApp>,
+    handler: impl Fn(&mut CanvasApp, &mut Context<CanvasApp>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_xs()
+        .bg(if active {
+            theme.surface_active
+        } else {
+            gpui::transparent_black()
+        })
+        .text_color(if active {
+            theme.accent
+        } else {
+            theme.text_muted
+        })
+        .when(!active, |el| el.hover(|s| s.bg(theme.surface_hover)))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            handler(this, cx);
+        }))
+        .child(label)
 }
 
 fn action_btn(
@@ -455,6 +574,162 @@ fn action_btn(
                     handler(this, cx);
                 }))
         })
-        .when(!enabled, |el| el.opacity(0.45))
+        .when(!enabled, |el| el.opacity(0.42))
         .child(label)
+}
+
+fn icon_stroke(width: f32) -> PathBuilder {
+    PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }))
+}
+
+fn tool_icon(tool: Tool, color: Hsla) -> impl IntoElement {
+    div().w(px(14.0)).h(px(14.0)).child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let x = f32::from(bounds.left());
+                let y = f32::from(bounds.top());
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                let pt = |fx: f32, fy: f32| point(px(x + w * fx), px(y + h * fy));
+
+                match tool {
+                    Tool::Select => {
+                        let mut b = icon_stroke(1.4);
+                        b.move_to(pt(0.22, 0.14));
+                        b.line_to(pt(0.22, 0.82));
+                        b.line_to(pt(0.42, 0.64));
+                        b.line_to(pt(0.62, 0.86));
+                        b.line_to(pt(0.72, 0.78));
+                        b.line_to(pt(0.54, 0.56));
+                        b.line_to(pt(0.80, 0.52));
+                        b.close();
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Tool::Rect => {
+                        window.paint_quad(quad(
+                            Bounds::new(pt(0.14, 0.20), size(px(w * 0.72), px(h * 0.60))),
+                            px(2.5),
+                            gpui::transparent_black(),
+                            px(1.5),
+                            color,
+                            Default::default(),
+                        ));
+                    }
+                    Tool::Ellipse => {
+                        let cx = x + w * 0.5;
+                        let cy = y + h * 0.5;
+                        let rx = w * 0.36;
+                        let ry = h * 0.30;
+                        let k = 0.552_284_7_f32;
+                        let mut b = icon_stroke(1.5);
+                        b.move_to(point(px(cx + rx), px(cy)));
+                        b.cubic_bezier_to(
+                            point(px(cx), px(cy + ry)),
+                            point(px(cx + rx), px(cy + ry * k)),
+                            point(px(cx + rx * k), px(cy + ry)),
+                        );
+                        b.cubic_bezier_to(
+                            point(px(cx - rx), px(cy)),
+                            point(px(cx - rx * k), px(cy + ry)),
+                            point(px(cx - rx), px(cy + ry * k)),
+                        );
+                        b.cubic_bezier_to(
+                            point(px(cx), px(cy - ry)),
+                            point(px(cx - rx), px(cy - ry * k)),
+                            point(px(cx - rx * k), px(cy - ry)),
+                        );
+                        b.cubic_bezier_to(
+                            point(px(cx + rx), px(cy)),
+                            point(px(cx + rx * k), px(cy - ry)),
+                            point(px(cx + rx), px(cy - ry * k)),
+                        );
+                        b.close();
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Tool::Freehand => {
+                        let mut b = icon_stroke(1.5);
+                        b.move_to(pt(0.16, 0.72));
+                        b.curve_to(pt(0.50, 0.44), pt(0.28, 0.16));
+                        b.curve_to(pt(0.84, 0.30), pt(0.70, 0.80));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Tool::Arrow => {
+                        let mut b = icon_stroke(1.5);
+                        b.move_to(pt(0.16, 0.80));
+                        b.line_to(pt(0.82, 0.20));
+                        b.move_to(pt(0.50, 0.20));
+                        b.line_to(pt(0.82, 0.20));
+                        b.line_to(pt(0.82, 0.52));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Tool::Text => {
+                        let mut b = icon_stroke(1.6);
+                        b.move_to(pt(0.20, 0.22));
+                        b.line_to(pt(0.80, 0.22));
+                        b.move_to(pt(0.50, 0.22));
+                        b.line_to(pt(0.50, 0.82));
+                        b.move_to(pt(0.36, 0.82));
+                        b.line_to(pt(0.64, 0.82));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
+fn lock_icon(locked: bool, color: Hsla) -> impl IntoElement {
+    div().w(px(14.0)).h(px(14.0)).child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let x = f32::from(bounds.left());
+                let y = f32::from(bounds.top());
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                let pt = |fx: f32, fy: f32| point(px(x + w * fx), px(y + h * fy));
+
+                window.paint_quad(quad(
+                    Bounds::new(pt(0.20, 0.46), size(px(w * 0.60), px(h * 0.42))),
+                    px(2.0),
+                    gpui::transparent_black(),
+                    px(1.4),
+                    color,
+                    Default::default(),
+                ));
+                let mut b = icon_stroke(1.4);
+                if locked {
+                    b.move_to(pt(0.32, 0.46));
+                    b.line_to(pt(0.32, 0.28));
+                    b.curve_to(pt(0.68, 0.28), pt(0.50, 0.08));
+                    b.line_to(pt(0.68, 0.46));
+                } else {
+                    b.move_to(pt(0.32, 0.46));
+                    b.line_to(pt(0.32, 0.28));
+                    b.curve_to(pt(0.68, 0.26), pt(0.50, 0.08));
+                }
+                if let Ok(p) = b.build() {
+                    window.paint_path(p, color);
+                }
+            },
+        )
+        .size_full(),
+    )
 }

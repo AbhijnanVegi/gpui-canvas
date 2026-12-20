@@ -1,6 +1,150 @@
 use crate::geometry::{Rect, Vec2, dist_to_segment};
 use crate::scene::{Element, ElementKind, Scene};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+    ArrowStart,
+    ArrowEnd,
+}
+
+/// Returns handle centers in world coordinates for a single selected element.
+pub fn handle_positions(el: &Element, pad_world: f32) -> Vec<(Handle, Vec2)> {
+    if let ElementKind::Arrow { start, end, .. } = el.kind {
+        return vec![(Handle::ArrowStart, start), (Handle::ArrowEnd, end)];
+    }
+    let b = el.bounds().expand(pad_world);
+    let cx = b.x + b.w * 0.5;
+    let cy = b.y + b.h * 0.5;
+    vec![
+        (Handle::TopLeft, Vec2::new(b.left(), b.top())),
+        (Handle::Top, Vec2::new(cx, b.top())),
+        (Handle::TopRight, Vec2::new(b.right(), b.top())),
+        (Handle::Right, Vec2::new(b.right(), cy)),
+        (Handle::BottomRight, Vec2::new(b.right(), b.bottom())),
+        (Handle::Bottom, Vec2::new(cx, b.bottom())),
+        (Handle::BottomLeft, Vec2::new(b.left(), b.bottom())),
+        (Handle::Left, Vec2::new(b.left(), cy)),
+    ]
+}
+
+pub fn hit_test_handles(el: &Element, world_pos: Vec2, pad_world: f32, tol: f32) -> Option<Handle> {
+    handle_positions(el, pad_world)
+        .into_iter()
+        .find(|(_, pos)| pos.distance(world_pos) <= tol)
+        .map(|(h, _)| h)
+}
+
+/// Computes a new bounding rectangle when dragging `handle` to `target` (world space).
+pub fn apply_resize_handle(orig: Rect, handle: Handle, target: Vec2, keep_aspect: bool) -> Rect {
+    let r = orig.normalized();
+    let mut left = r.left();
+    let mut right = r.right();
+    let mut top = r.top();
+    let mut bottom = r.bottom();
+
+    match handle {
+        Handle::TopLeft => {
+            left = target.x;
+            top = target.y;
+        }
+        Handle::Top => {
+            top = target.y;
+        }
+        Handle::TopRight => {
+            right = target.x;
+            top = target.y;
+        }
+        Handle::Right => {
+            right = target.x;
+        }
+        Handle::BottomRight => {
+            right = target.x;
+            bottom = target.y;
+        }
+        Handle::Bottom => {
+            bottom = target.y;
+        }
+        Handle::BottomLeft => {
+            left = target.x;
+            bottom = target.y;
+        }
+        Handle::Left => {
+            left = target.x;
+        }
+        Handle::ArrowStart | Handle::ArrowEnd => return r,
+    }
+
+    let min_size = 6.0;
+    if right - left < min_size {
+        if matches!(handle, Handle::TopLeft | Handle::Left | Handle::BottomLeft) {
+            left = right - min_size;
+        } else {
+            right = left + min_size;
+        }
+    }
+    if bottom - top < min_size {
+        if matches!(handle, Handle::TopLeft | Handle::Top | Handle::TopRight) {
+            top = bottom - min_size;
+        } else {
+            bottom = top + min_size;
+        }
+    }
+
+    let mut next = Rect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    };
+
+    if keep_aspect
+        && r.w > 1e-3
+        && r.h > 1e-3
+        && matches!(
+            handle,
+            Handle::TopLeft | Handle::TopRight | Handle::BottomRight | Handle::BottomLeft
+        )
+    {
+        let aspect = r.w / r.h;
+        let by_w_h = next.w / aspect;
+        if by_w_h >= next.h {
+            let dh = by_w_h - next.h;
+            if matches!(handle, Handle::TopLeft | Handle::TopRight) {
+                next.y -= dh;
+            }
+            next.h = by_w_h;
+        } else {
+            let new_w = next.h * aspect;
+            let dw = new_w - next.w;
+            if matches!(handle, Handle::TopLeft | Handle::BottomLeft) {
+                next.x -= dw;
+            }
+            next.w = new_w;
+        }
+    }
+
+    next
+}
+
+/// Returns IDs of all elements whose bounds intersect the marquee rectangle.
+pub fn hit_test_marquee(scene: &Scene, marquee: Rect) -> Vec<u64> {
+    let m = marquee.normalized();
+    scene
+        .elements
+        .iter()
+        .filter(|el| el.bounds().intersects(m))
+        .map(|el| el.id)
+        .collect()
+}
+
 /// Returns the topmost element id at `world_pos` using `tolerance` (in world units).
 pub fn hit_test_scene(scene: &Scene, world_pos: Vec2, tolerance: f32) -> Option<u64> {
     scene
@@ -176,5 +320,45 @@ mod tests {
         };
         assert!(hit_test_element(&arrow, Vec2::new(50.0, 52.0), 6.0));
         assert!(!hit_test_element(&arrow, Vec2::new(90.0, 10.0), 6.0));
+    }
+
+    #[test]
+    fn handle_hit_and_resize_and_marquee() {
+        let mut scene = Scene::default();
+        let id = scene.push_element(
+            ElementKind::Rect {
+                rect: Rect {
+                    x: 10.0,
+                    y: 20.0,
+                    w: 100.0,
+                    h: 50.0,
+                },
+            },
+            Style::default(),
+        );
+        let el = scene.find(id).unwrap();
+        assert_eq!(
+            hit_test_handles(el, Vec2::new(118.0, 78.0), 8.0, 10.0),
+            Some(Handle::BottomRight)
+        );
+        let resized = apply_resize_handle(
+            el.bounds(),
+            Handle::BottomRight,
+            Vec2::new(160.0, 120.0),
+            false,
+        );
+        assert_eq!(resized.w, 150.0);
+        assert_eq!(resized.h, 100.0);
+
+        let hits = hit_test_marquee(
+            &scene,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 50.0,
+                h: 50.0,
+            },
+        );
+        assert_eq!(hits, vec![id]);
     }
 }

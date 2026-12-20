@@ -116,6 +116,15 @@ impl Rect {
         let r = self.normalized();
         p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h
     }
+
+    pub fn intersects(self, other: Self) -> bool {
+        let a = self.normalized();
+        let b = other.normalized();
+        a.left() <= b.right()
+            && a.right() >= b.left()
+            && a.top() <= b.bottom()
+            && a.bottom() >= b.top()
+    }
 }
 
 /// Infinite canvas camera mapping between world space and screen space.
@@ -267,6 +276,18 @@ mod tests {
         assert_eq!(r.h, 40.0);
         assert!(r.contains(Vec2::new(35.0, 60.0)));
         assert!(!r.contains(Vec2::new(10.0, 60.0)));
+        assert!(r.intersects(Rect {
+            x: 40.0,
+            y: 70.0,
+            w: 20.0,
+            h: 20.0,
+        }));
+        assert!(!r.intersects(Rect {
+            x: 100.0,
+            y: 100.0,
+            w: 20.0,
+            h: 20.0,
+        }));
     }
 
     #[test]

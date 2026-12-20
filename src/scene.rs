@@ -75,6 +75,9 @@ pub struct Style {
     pub stroke_width: f32,
     /// When true, closed shapes (Rect/Ellipse) get a translucent tint of `stroke_color`.
     pub filled: bool,
+    /// Excalidraw-inspired deterministic hand-drawn wobble for shapes and arrows.
+    #[serde(default)]
+    pub rough: bool,
 }
 
 impl Default for Style {
@@ -83,6 +86,7 @@ impl Default for Style {
             stroke_color: format_hex(PALETTE[0].rgb),
             stroke_width: STROKE_WIDTHS[0].0,
             filled: false,
+            rough: false,
         }
     }
 }
@@ -160,6 +164,54 @@ impl Element {
                 position.x += delta.x;
                 position.y += delta.y;
             }
+        }
+    }
+
+    pub fn scale_from_bounds(&mut self, original: &Element, old_bounds: Rect, new_bounds: Rect) {
+        let old = old_bounds.normalized();
+        let new = new_bounds.normalized();
+        match (&mut self.kind, &original.kind) {
+            (ElementKind::Rect { rect }, _) | (ElementKind::Ellipse { rect }, _) => {
+                *rect = new;
+            }
+            (ElementKind::Freehand { points }, ElementKind::Freehand { points: orig_pts }) => {
+                let sx = if old.w > 1e-3 { new.w / old.w } else { 1.0 };
+                let sy = if old.h > 1e-3 { new.h / old.h } else { 1.0 };
+                for (dst, src) in points.iter_mut().zip(orig_pts.iter()) {
+                    dst.x = new.x + (src.x - old.x) * sx;
+                    dst.y = new.y + (src.y - old.y) * sy;
+                }
+            }
+            (
+                ElementKind::Arrow { start, end, .. },
+                ElementKind::Arrow {
+                    start: orig_s,
+                    end: orig_e,
+                    ..
+                },
+            ) => {
+                let sx = if old.w > 1e-3 { new.w / old.w } else { 1.0 };
+                let sy = if old.h > 1e-3 { new.h / old.h } else { 1.0 };
+                start.x = new.x + (orig_s.x - old.x) * sx;
+                start.y = new.y + (orig_s.y - old.y) * sy;
+                end.x = new.x + (orig_e.x - old.x) * sx;
+                end.y = new.y + (orig_e.y - old.y) * sy;
+            }
+            (
+                ElementKind::Text {
+                    position,
+                    font_size,
+                    ..
+                },
+                ElementKind::Text {
+                    font_size: orig_fs, ..
+                },
+            ) => {
+                let scale = if old.h > 1e-3 { new.h / old.h } else { 1.0 };
+                *position = Vec2::new(new.x, new.y);
+                *font_size = (orig_fs * scale).clamp(8.0, 140.0);
+            }
+            _ => {}
         }
     }
 
@@ -275,6 +327,41 @@ impl Scene {
     pub fn remove(&mut self, id: u64) -> Option<Element> {
         let idx = self.elements.iter().position(|e| e.id == id)?;
         Some(self.elements.remove(idx))
+    }
+
+    pub fn bring_to_front(&mut self, ids: &[u64]) -> bool {
+        let mut changed = false;
+        let mut moved = Vec::new();
+        let mut kept = Vec::with_capacity(self.elements.len());
+        for el in self.elements.drain(..) {
+            if ids.contains(&el.id) {
+                moved.push(el);
+            } else {
+                kept.push(el);
+            }
+        }
+        if !moved.is_empty() && !kept.is_empty() {
+            changed = true;
+        }
+        kept.extend(moved);
+        self.elements = kept;
+        changed
+    }
+
+    pub fn send_to_back(&mut self, ids: &[u64]) -> bool {
+        let mut moved = Vec::new();
+        let mut kept = Vec::with_capacity(self.elements.len());
+        for el in self.elements.drain(..) {
+            if ids.contains(&el.id) {
+                moved.push(el);
+            } else {
+                kept.push(el);
+            }
+        }
+        let changed = !moved.is_empty() && !kept.is_empty();
+        moved.extend(kept);
+        self.elements = moved;
+        changed
     }
 
     pub fn content_bounds(&self) -> Option<Rect> {
@@ -403,5 +490,52 @@ mod tests {
     fn parse_hex_roundtrip() {
         assert_eq!(format_hex(parse_hex_rgb("#f87171")), "#f87171");
         assert_eq!(parse_hex_rgb("invalid"), 0xE6E9F0);
+    }
+
+    #[test]
+    fn scale_and_z_order() {
+        let mut scene = Scene::default();
+        let a = scene.push_element(
+            ElementKind::Rect {
+                rect: Rect {
+                    x: 10.0,
+                    y: 20.0,
+                    w: 100.0,
+                    h: 50.0,
+                },
+            },
+            Style::default(),
+        );
+        let b = scene.push_element(
+            ElementKind::Ellipse {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 20.0,
+                    h: 20.0,
+                },
+            },
+            Style::default(),
+        );
+
+        let orig = scene.find(a).unwrap().clone();
+        let old_b = orig.bounds();
+        let new_b = Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        scene
+            .find_mut(a)
+            .unwrap()
+            .scale_from_bounds(&orig, old_b, new_b);
+        assert_eq!(scene.find(a).unwrap().bounds(), new_b);
+
+        scene.bring_to_front(&[a]);
+        assert_eq!(scene.elements.last().unwrap().id, a);
+        scene.send_to_back(&[a]);
+        assert_eq!(scene.elements.first().unwrap().id, a);
+        assert_eq!(scene.elements.last().unwrap().id, b);
     }
 }

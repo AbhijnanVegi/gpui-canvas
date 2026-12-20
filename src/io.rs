@@ -2,9 +2,40 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::geometry::Vec2;
-use crate::scene::{Element, ElementKind, Scene, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT};
+use crate::scene::{Element, ElementKind, SCENE_VERSION, Scene, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT};
+
+pub const CLIPBOARD_KIND: &str = "gpui-canvas/elements";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ClipboardEnvelope {
+    kind: String,
+    version: u32,
+    elements: Vec<Element>,
+}
+
+pub fn serialize_clipboard_elements(elements: &[Element]) -> Result<String> {
+    let env = ClipboardEnvelope {
+        kind: CLIPBOARD_KIND.to_string(),
+        version: SCENE_VERSION,
+        elements: elements.to_vec(),
+    };
+    serde_json::to_string(&env).context("failed to serialize clipboard elements")
+}
+
+pub fn parse_clipboard_elements(raw: &str) -> Option<Vec<Element>> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let env: ClipboardEnvelope = serde_json::from_str(trimmed).ok()?;
+    if env.kind != CLIPBOARD_KIND || env.elements.is_empty() {
+        return None;
+    }
+    Some(env.elements)
+}
 
 pub fn default_scene_path() -> PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -254,6 +285,7 @@ mod tests {
                 stroke_color: "#60a5fa".into(),
                 stroke_width: 3.5,
                 filled: true,
+                rough: false,
             },
         );
         scene.push_element(
@@ -290,6 +322,7 @@ mod tests {
                 stroke_color: "#34d399".into(),
                 stroke_width: 2.0,
                 filled: true,
+                rough: false,
             },
         );
         scene.push_element(
@@ -336,5 +369,25 @@ mod tests {
     fn svg_export_empty_scene() {
         let svg = export_svg(&Scene::default(), "#16171b");
         assert!(svg.contains("viewBox=\"0.0 0.0 640.0 400.0\""));
+    }
+
+    #[test]
+    fn clipboard_envelope_roundtrip_and_plain_text_ignored() {
+        let el = Element {
+            id: 42,
+            kind: ElementKind::Rect {
+                rect: Rect {
+                    x: 5.0,
+                    y: 6.0,
+                    w: 70.0,
+                    h: 80.0,
+                },
+            },
+            style: Style::default(),
+        };
+        let encoded = serialize_clipboard_elements(&[el.clone()]).expect("encode");
+        assert_eq!(parse_clipboard_elements(&encoded), Some(vec![el]));
+        assert_eq!(parse_clipboard_elements("just plain text"), None);
+        assert_eq!(parse_clipboard_elements(r#"{"other": true}"#), None);
     }
 }
