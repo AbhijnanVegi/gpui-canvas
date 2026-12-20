@@ -332,6 +332,23 @@ fn write_element_svg(out: &mut String, el: &Element) {
             }
             out.push_str("</text>\n");
         }
+        ElementKind::Frame { rect, title } => {
+            let r = rect.normalized();
+            out.push_str(&format!(
+                r#"  <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="12" ry="12" fill="none" stroke="{stroke}" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="6 4"/>"#,
+                r.x, r.y, r.w, r.h,
+            ));
+            out.push('\n');
+            if !title.is_empty() {
+                out.push_str(&format!(
+                    r#"  <text x="{:.1}" y="{:.1}" fill="{stroke}" fill-opacity="0.7" font-family="sans-serif" font-size="13">{}</text>"#,
+                    r.x + 2.0,
+                    r.y - 8.0,
+                    escape_xml(title),
+                ));
+                out.push('\n');
+            }
+        }
     }
 }
 

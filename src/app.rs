@@ -7,7 +7,7 @@ use gpui::{
     ScrollEvent, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
-use crate::geometry::{Rect, Vec2, constrain_square, snap_angle_45};
+use crate::geometry::{Rect, Vec2, Viewport, constrain_square, snap_angle_45};
 use crate::hit_test::{
     Handle, apply_resize_handle, hit_test_handles, hit_test_marquee, hit_test_scene,
 };
@@ -67,6 +67,25 @@ enum DragAction {
         start: Vec2,
         current: Vec2,
     },
+    DrawFrame {
+        start: Vec2,
+        current: Vec2,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CameraAnim {
+    from: Viewport,
+    to: Viewport,
+    started_at: Instant,
+    duration: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct PresentationState {
+    pub slides: Vec<(u64, Rect, String)>,
+    pub index: usize,
+    pub saved_viewport: Viewport,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +95,7 @@ struct TextEditState {
     content: String,
     font_size: f32,
     style: Style,
+    is_frame_title: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +121,8 @@ pub struct CanvasApp {
     pub menu_open: bool,
     pub recent_diagrams: Vec<SavedDiagram>,
     pub dark_mode: bool,
+    pub presentation: Option<PresentationState>,
+    camera_anim: Option<CameraAnim>,
     pub toast: Option<Toast>,
     pub last_viewport_size: Vec2,
     last_mouse_screen: Vec2,
@@ -164,6 +186,8 @@ impl CanvasApp {
             menu_open: false,
             recent_diagrams: Vec::new(),
             dark_mode: settings.dark_mode,
+            presentation: None,
+            camera_anim: None,
             toast,
             last_viewport_size: Vec2::new(1280.0, 800.0),
             last_mouse_screen: Vec2::new(640.0, 400.0),
@@ -193,13 +217,121 @@ impl CanvasApp {
     }
 
     pub fn show_inspector(&self) -> bool {
-        !self.menu_open
+        self.presentation.is_none()
+            && !self.menu_open
             && !self.is_editing_text()
             && (!self.selected_ids.is_empty() || self.tool != Tool::Select)
     }
 
+    pub fn is_presenting(&self) -> bool {
+        self.presentation.is_some()
+    }
+
+    pub fn slide_count(&self) -> usize {
+        self.scene
+            .elements
+            .iter()
+            .filter(|e| matches!(e.kind, ElementKind::Frame { .. }))
+            .count()
+    }
+
+    pub fn start_presentation(&mut self, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit();
+        }
+        self.menu_open = false;
+        self.drag = None;
+        self.hovered_id = None;
+        self.hovered_handle = None;
+
+        let slides = self.scene.slides();
+        if slides.is_empty() {
+            self.show_toast("Add a Frame (F / 7) to create slides first", false);
+            cx.notify();
+            return;
+        }
+
+        // Start on the selected frame if one is selected, otherwise slide 1.
+        let initial_idx = self
+            .selected_ids
+            .first()
+            .and_then(|id| slides.iter().position(|(sid, _, _)| sid == id))
+            .unwrap_or(0);
+
+        let saved_viewport = self.scene.viewport;
+        let target_vp =
+            Viewport::fit_rect(slides[initial_idx].1, self.last_viewport_size, 48.0);
+        self.presentation = Some(PresentationState {
+            slides,
+            index: initial_idx,
+            saved_viewport,
+        });
+        self.animate_camera_to(target_vp, 280);
+        cx.notify();
+    }
+
+    pub fn exit_presentation(&mut self, cx: &mut Context<Self>) {
+        let Some(pres) = self.presentation.take() else {
+            return;
+        };
+        self.animate_camera_to(pres.saved_viewport, 240);
+        cx.notify();
+    }
+
+    pub fn present_next(&mut self, cx: &mut Context<Self>) {
+        let Some(pres) = &mut self.presentation else {
+            return;
+        };
+        if pres.index + 1 < pres.slides.len() {
+            pres.index += 1;
+            let rect = pres.slides[pres.index].1;
+            let target = Viewport::fit_rect(rect, self.last_viewport_size, 48.0);
+            self.animate_camera_to(target, 280);
+            cx.notify();
+        }
+    }
+
+    pub fn present_prev(&mut self, cx: &mut Context<Self>) {
+        let Some(pres) = &mut self.presentation else {
+            return;
+        };
+        if pres.index > 0 {
+            pres.index -= 1;
+            let rect = pres.slides[pres.index].1;
+            let target = Viewport::fit_rect(rect, self.last_viewport_size, 48.0);
+            self.animate_camera_to(target, 280);
+            cx.notify();
+        }
+    }
+
+    pub fn present_goto(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(pres) = &mut self.presentation else {
+            return;
+        };
+        if index < pres.slides.len() && index != pres.index {
+            pres.index = index;
+            let rect = pres.slides[pres.index].1;
+            let target = Viewport::fit_rect(rect, self.last_viewport_size, 48.0);
+            self.animate_camera_to(target, 280);
+            cx.notify();
+        }
+    }
+
+    fn animate_camera_to(&mut self, to: Viewport, duration_ms: u64) {
+        self.camera_anim = Some(CameraAnim {
+            from: self.scene.viewport,
+            to,
+            started_at: Instant::now(),
+            duration: Duration::from_millis(duration_ms),
+        });
+    }
+
     pub fn toggle_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_open = !self.menu_open;
+        if self.is_presenting() {
+            return;
+        }
+
         if self.menu_open {
             self.refresh_recent_diagrams();
         }
@@ -735,7 +867,11 @@ impl CanvasApp {
         match save_scene(&self.scene, &self.file_path) {
             Ok(()) => {
                 self.dirty = false;
-                if self.menu_open {
+                if self.is_presenting() {
+            return;
+        }
+
+        if self.menu_open {
                     self.refresh_recent_diagrams();
                 }
                 self.show_toast(format!("Saved {}", self.file_path.display()), false);
@@ -815,6 +951,18 @@ impl CanvasApp {
         let Some(edit) = self.text_edit.take() else {
             return;
         };
+        if edit.is_frame_title {
+            if let Some(id) = edit.editing_id {
+                self.record_history();
+                if let Some(el) = self.scene.find_mut(id)
+                    && let ElementKind::Frame { title, .. } = &mut el.kind
+                {
+                    *title = edit.content.trim().to_string();
+                }
+                self.dirty = true;
+            }
+            return;
+        }
         let trimmed = edit.content.trim_end();
         if let Some(id) = edit.editing_id {
             self.record_history();
@@ -865,6 +1013,22 @@ impl CanvasApp {
                 content,
                 font_size,
                 style: el.style,
+                is_frame_title: false,
+            });
+            true
+        } else if let ElementKind::Frame { rect, title } = el.kind {
+            let r = rect.normalized();
+            self.selected_ids = vec![id];
+            self.text_edit = Some(TextEditState {
+                editing_id: Some(id),
+                position: Vec2::new(r.left() + 2.0, r.top() - 26.0),
+                content: title,
+                font_size: 14.0,
+                style: Style {
+                    font_family: FontFamily::Sans,
+                    ..el.style
+                },
+                is_frame_title: true,
             });
             true
         } else {
@@ -888,6 +1052,10 @@ impl CanvasApp {
                 start: *start,
                 end: *current,
                 arrowhead: self.arrowhead_default,
+            },
+            DragAction::DrawFrame { start, current } => ElementKind::Frame {
+                rect: Rect::from_points(*start, *current),
+                title: self.scene.next_slide_title(),
             },
             _ => return None,
         };
@@ -956,6 +1124,10 @@ impl CanvasApp {
             return;
         }
 
+        if self.is_presenting() {
+            return;
+        }
+
         if self.menu_open {
             self.menu_open = false;
             cx.notify();
@@ -1015,6 +1187,7 @@ impl CanvasApp {
                             content: String::new(),
                             font_size: TEXT_FONT_SIZE,
                             style: self.style.clone(),
+                            is_frame_title: false,
                         });
                         cx.notify();
                         return;
@@ -1097,6 +1270,14 @@ impl CanvasApp {
                     content: String::new(),
                     font_size: TEXT_FONT_SIZE,
                     style: self.style.clone(),
+                    is_frame_title: false,
+                });
+            }
+            Tool::Frame => {
+                self.selected_ids.clear();
+                self.drag = Some(DragAction::DrawFrame {
+                    start: world,
+                    current: world,
                 });
             }
         }
@@ -1249,6 +1430,19 @@ impl CanvasApp {
                     world
                 };
             }
+            Some(DragAction::DrawFrame { start, current }) => {
+                if shift {
+                    let dx = world.x - start.x;
+                    let w = dx.abs().max(20.0);
+                    let h = w * 9.0 / 16.0;
+                    *current = Vec2::new(
+                        start.x + if dx >= 0.0 { w } else { -w },
+                        start.y + if world.y >= start.y { h } else { -h },
+                    );
+                } else {
+                    *current = world;
+                }
+            }
             None => {}
         }
         cx.notify();
@@ -1336,10 +1530,44 @@ impl CanvasApp {
                     self.dirty = true;
                 }
             }
+            DragAction::DrawFrame { start, current } => {
+                let r = Rect::from_points(start, current);
+                let frame_rect = if r.w < 24.0 && r.h < 24.0 {
+                    // Single click drops a standard 16:9 slide frame centered on cursor.
+                    Rect {
+                        x: start.x - 480.0,
+                        y: start.y - 270.0,
+                        w: 960.0,
+                        h: 540.0,
+                    }
+                } else {
+                    r
+                };
+                self.record_history();
+                let title = self.scene.next_slide_title();
+                let id = self.scene.push_element(
+                    ElementKind::Frame {
+                        rect: frame_rect,
+                        title,
+                    },
+                    Style {
+                        font_family: FontFamily::Sans,
+                        ..self.style.clone()
+                    },
+                );
+                self.selected_ids = vec![id];
+                if !self.tool_locked {
+                    self.tool = Tool::Select;
+                }
+                self.dirty = true;
+            }
         }
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.is_presenting() {
+            return;
+        }
         let delta = ev.delta.pixel_delta(px(24.0));
         let dx = f32::from(delta.x);
         let dy = f32::from(delta.y);
@@ -1359,6 +1587,22 @@ impl CanvasApp {
         let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
         let shift = ev.keystroke.modifiers.shift;
         let alt = ev.keystroke.modifiers.alt;
+
+        // Presentation mode owns keyboard navigation.
+        if self.is_presenting() {
+            match key {
+                "escape" => self.exit_presentation(cx),
+                "right" | "down" | "space" | "enter" | "pagedown" => self.present_next(cx),
+                "left" | "up" | "backspace" | "pageup" => self.present_prev(cx),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                    if let Ok(n) = key.parse::<usize>() {
+                        self.present_goto(n - 1, cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
 
         // Inline text editing mode captures typing keys and text clipboard shortcuts.
         if let Some(edit) = &mut self.text_edit {
@@ -1396,7 +1640,11 @@ impl CanvasApp {
                 return;
             }
             if key == "enter" {
-                edit.content.push('\n');
+                if edit.is_frame_title {
+                    self.commit_text_edit();
+                } else {
+                    edit.content.push('\n');
+                }
                 cx.notify();
                 return;
             }
@@ -1449,6 +1697,7 @@ impl CanvasApp {
                 "s" => self.save_to_disk(cx),
                 "o" => self.load_from_disk(cx),
                 "e" => self.export_svg(cx),
+                "p" if shift => self.start_presentation(cx),
                 "=" | "+" => self.zoom_by(1.2, None, cx),
                 "-" | "_" => self.zoom_by(1.0 / 1.2, None, cx),
                 "0" => self.reset_view(cx),
@@ -1469,11 +1718,16 @@ impl CanvasApp {
             "p" | "4" => self.set_tool(Tool::Freehand, cx),
             "a" | "5" => self.set_tool(Tool::Arrow, cx),
             "t" | "6" => self.set_tool(Tool::Text, cx),
+            "f" | "7" => self.set_tool(Tool::Frame, cx),
             "q" | "l" => self.toggle_tool_lock(cx),
             "]" => self.bring_selected_to_front(cx),
             "[" => self.send_selected_to_back(cx),
             "escape" => {
-                if self.menu_open {
+                if self.is_presenting() {
+            return;
+        }
+
+        if self.menu_open {
                     self.menu_open = false;
                 } else if self.drag.is_some() {
                     self.drag = None;
@@ -1540,7 +1794,9 @@ impl CanvasApp {
                 }
             }
             Tool::Text => CursorStyle::IBeam,
-            Tool::Rect | Tool::Ellipse | Tool::Freehand | Tool::Arrow => CursorStyle::Crosshair,
+            Tool::Rect | Tool::Ellipse | Tool::Freehand | Tool::Arrow | Tool::Frame => {
+                CursorStyle::Crosshair
+            }
         }
     }
 }
@@ -1557,6 +1813,21 @@ impl Render for CanvasApp {
         let win_size = window.bounds().size;
         self.last_viewport_size = Vec2::new(f32::from(win_size.width), f32::from(win_size.height));
 
+        // Advance smooth slide transition animation if active.
+        if let Some(anim) = &self.camera_anim {
+            let progress = anim.started_at.elapsed().as_secs_f32()
+                / anim.duration.as_secs_f32().max(0.001);
+            if progress >= 1.0 {
+                self.scene.viewport = anim.to;
+                self.camera_anim = None;
+            } else {
+                let eased = 1.0 - (1.0 - progress).powi(3);
+                self.scene.viewport = anim.from.lerp(anim.to, eased);
+                window.request_animation_frame();
+            }
+        }
+
+        let presenting = self.is_presenting();
         let theme = self.theme();
         let snapshot = RenderSnapshot {
             viewport: self.scene.viewport,
@@ -1566,12 +1837,13 @@ impl Render for CanvasApp {
             marquee: self.current_marquee(),
             draft: self.current_draft(),
             active_text: self.text_edit.as_ref().map(|t| ActiveTextRender {
-                editing_id: t.editing_id,
+                editing_id: if t.is_frame_title { None } else { t.editing_id },
                 position: t.position,
                 content: t.content.clone(),
                 font_size: t.font_size,
                 style: t.style.clone(),
             }),
+            presenting,
             theme,
         };
 
@@ -1628,20 +1900,26 @@ impl Render for CanvasApp {
                     }))
                     .child(canvas_layer(snapshot)),
             )
-            .when(self.scene.elements.is_empty() && !self.is_editing_text(), |d| {
-                d.child(ui::render_empty_hint(&theme))
+            .when(
+                !presenting && self.scene.elements.is_empty() && !self.is_editing_text(),
+                |d| d.child(ui::render_empty_hint(&theme)),
+            )
+            .when(!presenting, |d| {
+                d.child(ui::render_file_badge(self, &theme, cx))
+                    .child(ui::render_toolbar(self, &theme, cx))
+                    .child(ui::render_actions(self, &theme, cx))
+                    .when(self.menu_open, |d| {
+                        d.child(ui::render_menu_popover(self, &theme, cx))
+                    })
+                    .when(self.show_inspector(), |d| {
+                        d.child(ui::render_inspector(self, &theme, cx))
+                    })
+                    .child(ui::render_bottom_left_controls(self, &theme, cx))
+                    .child(ui::render_status_pill(self, &theme))
             })
-            .child(ui::render_file_badge(self, &theme, cx))
-            .child(ui::render_toolbar(self, &theme, cx))
-            .child(ui::render_actions(self, &theme, cx))
-            .when(self.menu_open, |d| {
-                d.child(ui::render_menu_popover(self, &theme, cx))
+            .when(presenting, |d| {
+                d.child(ui::render_presentation_hud(self, &theme, cx))
             })
-            .when(self.show_inspector(), |d| {
-                d.child(ui::render_inspector(self, &theme, cx))
-            })
-            .child(ui::render_bottom_left_controls(self, &theme, cx))
-            .child(ui::render_status_pill(self, &theme))
             .when_some(self.active_toast().cloned(), |d, toast| {
                 d.child(ui::render_toast(&toast, &theme))
             })

@@ -34,6 +34,10 @@ pub enum Icon {
     BgFill,
     Minus,
     Plus,
+    Play,
+    ChevronLeft,
+    ChevronRight,
+    Close,
 }
 
 fn stroke(width: f32) -> PathBuilder {
@@ -148,6 +152,20 @@ pub fn icon(kind: Icon, px_size: f32, color: Hsla) -> impl IntoElement {
                         b.line_to(pt(0.50, 0.82));
                         b.move_to(pt(0.36, 0.82));
                         b.line_to(pt(0.64, 0.82));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::Tool(Tool::Frame) => {
+                        let mut b = stroke(sw);
+                        for fx in [0.30, 0.70] {
+                            b.move_to(pt(fx, 0.14));
+                            b.line_to(pt(fx, 0.86));
+                        }
+                        for fy in [0.30, 0.70] {
+                            b.move_to(pt(0.14, fy));
+                            b.line_to(pt(0.86, fy));
+                        }
                         if let Ok(p) = b.build() {
                             window.paint_path(p, color);
                         }
@@ -505,6 +523,44 @@ pub fn icon(kind: Icon, px_size: f32, color: Hsla) -> impl IntoElement {
                         b.line_to(pt(0.78, 0.50));
                         b.move_to(pt(0.50, 0.22));
                         b.line_to(pt(0.50, 0.78));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::Play => {
+                        let mut b = stroke(sw);
+                        b.move_to(pt(0.28, 0.18));
+                        b.line_to(pt(0.80, 0.50));
+                        b.line_to(pt(0.28, 0.82));
+                        b.close();
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::ChevronLeft => {
+                        let mut b = stroke(sw);
+                        b.move_to(pt(0.64, 0.20));
+                        b.line_to(pt(0.34, 0.50));
+                        b.line_to(pt(0.64, 0.80));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::ChevronRight => {
+                        let mut b = stroke(sw);
+                        b.move_to(pt(0.36, 0.20));
+                        b.line_to(pt(0.66, 0.50));
+                        b.line_to(pt(0.36, 0.80));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::Close => {
+                        let mut b = stroke(sw);
+                        b.move_to(pt(0.24, 0.24));
+                        b.line_to(pt(0.76, 0.76));
+                        b.move_to(pt(0.76, 0.24));
+                        b.line_to(pt(0.24, 0.76));
                         if let Ok(p) = b.build() {
                             window.paint_path(p, color);
                         }

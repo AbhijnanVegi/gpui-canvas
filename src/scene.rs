@@ -15,16 +15,18 @@ pub enum Tool {
     Freehand,
     Arrow,
     Text,
+    Frame,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 6] = [
+    pub const ALL: [Tool; 7] = [
         Tool::Select,
         Tool::Rect,
         Tool::Ellipse,
         Tool::Freehand,
         Tool::Arrow,
         Tool::Text,
+        Tool::Frame,
     ];
 }
 
@@ -143,6 +145,11 @@ pub enum ElementKind {
         #[serde(default = "default_font_size")]
         font_size: f32,
     },
+    Frame {
+        rect: Rect,
+        #[serde(default)]
+        title: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -183,6 +190,10 @@ impl Element {
                 position.x += delta.x;
                 position.y += delta.y;
             }
+            ElementKind::Frame { rect, .. } => {
+                rect.x += delta.x;
+                rect.y += delta.y;
+            }
         }
     }
 
@@ -190,7 +201,9 @@ impl Element {
         let old = old_bounds.normalized();
         let new = new_bounds.normalized();
         match (&mut self.kind, &original.kind) {
-            (ElementKind::Rect { rect }, _) | (ElementKind::Ellipse { rect }, _) => {
+            (ElementKind::Rect { rect }, _)
+            | (ElementKind::Ellipse { rect }, _)
+            | (ElementKind::Frame { rect, .. }, _) => {
                 *rect = new;
             }
             (ElementKind::Freehand { points }, ElementKind::Freehand { points: orig_pts }) => {
@@ -236,7 +249,9 @@ impl Element {
 
     pub fn bounds(&self) -> Rect {
         match &self.kind {
-            ElementKind::Rect { rect } | ElementKind::Ellipse { rect } => rect.normalized(),
+            ElementKind::Rect { rect }
+            | ElementKind::Ellipse { rect }
+            | ElementKind::Frame { rect, .. } => rect.normalized(),
             ElementKind::Freehand { points } => {
                 let Some(first) = points.first() else {
                     return Rect::default();
@@ -388,12 +403,39 @@ impl Scene {
             let stroke_pad = e.style.stroke_width * 0.5;
             let arrow_pad = match e.kind {
                 ElementKind::Arrow { arrowhead: true, .. } => 14.0,
+                ElementKind::Frame { .. } => 24.0,
                 _ => 0.0,
             };
             e.bounds().expand(stroke_pad + arrow_pad)
         });
         let first = iter.next()?;
         Some(iter.fold(first, |acc, r| acc.union(r)))
+    }
+
+    /// Returns presentation slides (`Frame` elements) in stable creation order.
+    pub fn slides(&self) -> Vec<(u64, Rect, String)> {
+        let mut list: Vec<(u64, Rect, String)> = self
+            .elements
+            .iter()
+            .filter_map(|e| {
+                if let ElementKind::Frame { rect, title } = &e.kind {
+                    Some((e.id, rect.normalized(), title.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        list.sort_by_key(|(id, _, _)| *id);
+        list
+    }
+
+    pub fn next_slide_title(&self) -> String {
+        let count = self
+            .elements
+            .iter()
+            .filter(|e| matches!(e.kind, ElementKind::Frame { .. }))
+            .count();
+        format!("Slide {}", count + 1)
     }
 }
 
@@ -556,5 +598,42 @@ mod tests {
         scene.send_to_back(&[a]);
         assert_eq!(scene.elements.first().unwrap().id, a);
         assert_eq!(scene.elements.last().unwrap().id, b);
+    }
+
+    #[test]
+    fn slides_ordered_by_id() {
+        let mut scene = Scene::default();
+        assert_eq!(scene.next_slide_title(), "Slide 1");
+        let s1 = scene.push_element(
+            ElementKind::Frame {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 400.0,
+                    h: 225.0,
+                },
+                title: "Intro".into(),
+            },
+            Style::default(),
+        );
+        assert_eq!(scene.next_slide_title(), "Slide 2");
+        let s2 = scene.push_element(
+            ElementKind::Frame {
+                rect: Rect {
+                    x: 500.0,
+                    y: 0.0,
+                    w: 400.0,
+                    h: 225.0,
+                },
+                title: "Demo".into(),
+            },
+            Style::default(),
+        );
+        let slides = scene.slides();
+        assert_eq!(slides.len(), 2);
+        assert_eq!(slides[0].0, s1);
+        assert_eq!(slides[0].2, "Intro");
+        assert_eq!(slides[1].0, s2);
+        assert_eq!(slides[1].2, "Demo");
     }
 }

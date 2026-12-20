@@ -61,7 +61,7 @@ pub fn render_empty_hint(theme: &CanvasTheme) -> impl IntoElement {
                         .child(hint_chip("R", "Rect", theme))
                         .child(hint_chip("E", "Ellipse", theme))
                         .child(hint_chip("A", "Arrow", theme))
-                        .child(hint_chip("P", "Pen", theme))
+                        .child(hint_chip("F", "Slide", theme))
                         .child(hint_chip("Space", "Pan", theme))
                         .child(hint_chip("Ctrl+V", "Paste", theme)),
                 ),
@@ -293,6 +293,16 @@ pub fn render_menu_popover(
             |t, cx| t.save_to_disk(cx),
         ))
         .child(menu_action_row(
+            "menu-present",
+            Icon::Play,
+            "Present slides",
+            "Ctrl+Shift+P",
+            theme,
+            false,
+            cx,
+            |t, cx| t.start_presentation(cx),
+        ))
+        .child(menu_action_row(
             "menu-svg",
             Icon::ExportSvg,
             "Export SVG",
@@ -492,13 +502,14 @@ pub fn render_toolbar(
         .child(panel)
 }
 
-/// Compact top-right utility pill (Paste & Theme toggle; file actions live in the menu).
+/// Compact top-right utility pill (Present, Paste & Theme toggle; file actions live in the menu).
 pub fn render_actions(
     app: &CanvasApp,
     theme: &CanvasTheme,
     cx: &mut Context<CanvasApp>,
 ) -> impl IntoElement {
     let theme_icon = if app.dark_mode { Icon::Sun } else { Icon::Moon };
+    let slides = app.slide_count();
     floating_card(theme)
         .absolute()
         .top(px(16.0))
@@ -507,6 +518,48 @@ pub fn render_actions(
         .flex()
         .items_center()
         .gap(px(2.0))
+        .child(
+            div()
+                .id("btn-present")
+                .h(px(30.0))
+                .px_2()
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .bg(if slides > 0 {
+                    theme.surface_active
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(slides == 0, |el| el.hover(|s| s.bg(theme.surface_hover)))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.start_presentation(cx);
+                }))
+                .child(icon(
+                    Icon::Play,
+                    13.0,
+                    if slides > 0 {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    },
+                ))
+                .when(slides > 0, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.accent)
+                            .child(format!("{slides}")),
+                    )
+                }),
+        )
+        .child(v_sep(theme))
         .child(icon_btn("btn-paste", Icon::Paste, true, theme, cx, |t, cx| {
             t.paste_from_clipboard(cx);
         }))
@@ -514,6 +567,88 @@ pub fn render_actions(
         .child(icon_btn("btn-theme", theme_icon, true, theme, cx, |t, cx| {
             t.toggle_theme(cx);
         }))
+}
+
+/// Minimal floating bottom-center HUD shown during Presentation Mode.
+pub fn render_presentation_hud(
+    app: &CanvasApp,
+    theme: &CanvasTheme,
+    cx: &mut Context<CanvasApp>,
+) -> impl IntoElement {
+    let Some(pres) = &app.presentation else {
+        return div().into_any_element();
+    };
+    let total = pres.slides.len();
+    let idx = pres.index;
+    let can_prev = idx > 0;
+    let can_next = idx + 1 < total;
+    let title = pres
+        .slides
+        .get(idx)
+        .map(|(_, _, t)| t.clone())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| format!("Slide {}", idx + 1));
+
+    div()
+        .absolute()
+        .bottom(px(24.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            floating_card(theme)
+                .p(px(4.0))
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(icon_btn(
+                    "pres-prev",
+                    Icon::ChevronLeft,
+                    can_prev,
+                    theme,
+                    cx,
+                    |t, cx| t.present_prev(cx),
+                ))
+                .child(
+                    div()
+                        .px_2p5()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .child(format!("{} / {total}", idx + 1)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(title),
+                        ),
+                )
+                .child(icon_btn(
+                    "pres-next",
+                    Icon::ChevronRight,
+                    can_next,
+                    theme,
+                    cx,
+                    |t, cx| t.present_next(cx),
+                ))
+                .child(v_sep(theme))
+                .child(icon_btn(
+                    "pres-exit",
+                    Icon::Close,
+                    true,
+                    theme,
+                    cx,
+                    |t, cx| t.exit_presentation(cx),
+                )),
+        )
+        .into_any_element()
 }
 
 /// Excalidraw-style left contextual properties card.
@@ -928,9 +1063,13 @@ pub fn render_bottom_left_controls(
 
 pub fn render_status_pill(app: &CanvasApp, theme: &CanvasTheme) -> impl IntoElement {
     let count = app.scene.elements.len();
+    let slides = app.slide_count();
     let selected = app.selected_ids.len();
     let text = if selected > 0 {
         format!("{selected} selected · {count} total")
+    } else if slides > 0 {
+        let s_word = if slides == 1 { "slide" } else { "slides" };
+        format!("{slides} {s_word} · {count} objects")
     } else if count == 1 {
         "1 object".to_string()
     } else {

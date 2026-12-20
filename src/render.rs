@@ -114,6 +114,7 @@ pub struct RenderSnapshot {
     pub marquee: Option<Rect>,
     pub draft: Option<Element>,
     pub active_text: Option<ActiveTextRender>,
+    pub presenting: bool,
     pub theme: CanvasTheme,
 }
 
@@ -127,17 +128,32 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
             // Background fill
             window.paint_quad(fill(bounds, theme.bg));
 
-            // Adaptive dot grid + subtle origin crosshair
-            paint_dot_grid(bounds, vp, &theme, window);
+            if !snapshot.presenting {
+                // Adaptive dot grid + subtle origin crosshair
+                paint_dot_grid(bounds, vp, &theme, window);
+            }
 
             let editing_id = snapshot.active_text.as_ref().and_then(|t| t.editing_id);
 
-            // Committed elements
+            // Paint slide frames behind diagram content (hidden while presenting).
+            if !snapshot.presenting {
+                for el in &snapshot.elements {
+                    if matches!(el.kind, ElementKind::Frame { .. }) {
+                        paint_element(el, vp, &theme, window, cx);
+                    }
+                }
+            }
+
+            // Committed non-frame elements
             for el in &snapshot.elements {
-                if editing_id == Some(el.id) {
+                if editing_id == Some(el.id) || matches!(el.kind, ElementKind::Frame { .. }) {
                     continue;
                 }
                 paint_element(el, vp, &theme, window, cx);
+            }
+
+            if snapshot.presenting {
+                return;
             }
 
             // Subtle hover affordance (tldraw/Excalidraw tactile feel)
@@ -665,6 +681,59 @@ fn paint_element(
                 cx,
             );
         }
+        ElementKind::Frame { rect, title } => {
+            paint_frame(*rect, title, vp, theme, window, cx);
+        }
+    }
+}
+
+fn paint_frame(
+    rect: Rect,
+    title: &str,
+    vp: Viewport,
+    theme: &CanvasTheme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let r = rect.normalized();
+    let tl = vp.world_to_screen(Vec2::new(r.x, r.y));
+    let w = r.w * vp.zoom;
+    let h = r.h * vp.zoom;
+    let border_color = Hsla {
+        a: if theme.dark { 0.42 } else { 0.34 },
+        ..theme.text_muted
+    };
+    let fill_tint = Hsla {
+        a: if theme.dark { 0.04 } else { 0.025 },
+        ..theme.selection
+    };
+    let radius = (12.0 * vp.zoom).min(w.min(h) * 0.15).max(4.0);
+
+    window.paint_quad(quad(
+        Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
+        px(radius),
+        fill_tint,
+        px(1.5),
+        border_color,
+        Default::default(),
+    ));
+
+    if !title.is_empty() {
+        let fs = px((13.0 * vp.zoom.clamp(0.75, 1.35)).max(10.0));
+        let lh = fs * 1.3;
+        let run = TextRun {
+            len: title.len(),
+            font: font("sans-serif"),
+            color: theme.text_muted,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(title.to_string().into(), fs, &[run], None);
+        let y = px(tl.y) - lh - px(4.0);
+        let _ = shaped.paint(point(px(tl.x + 2.0), y), lh, TextAlign::Left, None, window, cx);
     }
 }
 

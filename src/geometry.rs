@@ -183,6 +183,33 @@ impl Viewport {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+
+    /// Computes a viewport that centers and fits `world_rect` inside `screen_size` with padding.
+    pub fn fit_rect(world_rect: Rect, screen_size: Vec2, padding: f32) -> Self {
+        let r = world_rect.normalized();
+        let avail_w = (screen_size.x - padding * 2.0).max(64.0);
+        let avail_h = (screen_size.y - padding * 2.0).max(64.0);
+        let zx = avail_w / r.w.max(1.0);
+        let zy = avail_h / r.h.max(1.0);
+        let zoom = zx.min(zy).clamp(MIN_ZOOM, MAX_ZOOM);
+        let center = r.center();
+        let offset = Vec2::new(
+            screen_size.x * 0.5 - center.x * zoom,
+            screen_size.y * 0.5 - center.y * zoom,
+        );
+        Self { offset, zoom }
+    }
+
+    pub fn lerp(self, target: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        Self {
+            offset: Vec2::new(
+                self.offset.x + (target.offset.x - self.offset.x) * t,
+                self.offset.y + (target.offset.y - self.offset.y) * t,
+            ),
+            zoom: self.zoom + (target.zoom - self.zoom) * t,
+        }
+    }
 }
 
 /// Constrains an end point relative to `start` so the resulting delta forms a square.
@@ -321,6 +348,21 @@ mod tests {
             h: 200.0,
         };
         assert!(approx(large.corner_radius(), 24.0));
+    }
+
+    #[test]
+    fn fit_rect_centers_and_scales() {
+        let slide = Rect {
+            x: 100.0,
+            y: 50.0,
+            w: 800.0,
+            h: 400.0,
+        };
+        let vp = Viewport::fit_rect(slide, Vec2::new(1000.0, 600.0), 100.0);
+        assert!(approx(vp.zoom, 1.0));
+        let screen_center = vp.world_to_screen(slide.center());
+        assert!(approx(screen_center.x, 500.0));
+        assert!(approx(screen_center.y, 300.0));
     }
 
     #[test]

@@ -163,7 +163,23 @@ pub fn hit_test_element(el: &Element, p: Vec2, tolerance: f32) -> bool {
         ElementKind::Freehand { points } => hit_test_polyline(points, p, tol),
         ElementKind::Arrow { start, end, .. } => dist_to_segment(p, *start, *end) <= tol,
         ElementKind::Text { .. } => el.bounds().expand(6.0).contains(p),
+        ElementKind::Frame { rect, title } => hit_test_frame(*rect, title, p, tol),
     }
+}
+
+fn hit_test_frame(rect: Rect, title: &str, p: Vec2, tol: f32) -> bool {
+    let r = rect.normalized();
+    let label_w = (title.chars().count().max(6) as f32 * 8.0 + 16.0).min(r.w.max(80.0));
+    let label_rect = Rect {
+        x: r.left(),
+        y: r.top() - 28.0,
+        w: label_w,
+        h: 28.0,
+    };
+    if label_rect.contains(p) {
+        return true;
+    }
+    hit_test_rect(r, p, false, tol)
 }
 
 fn hit_test_rect(rect: Rect, p: Vec2, filled: bool, tol: f32) -> bool {
