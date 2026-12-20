@@ -1,6 +1,7 @@
 mod app;
 mod geometry;
 mod hit_test;
+mod icons;
 mod io;
 mod render;
 mod scene;

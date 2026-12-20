@@ -58,15 +58,15 @@ pub struct Swatch {
 }
 
 pub const PALETTE: [Swatch; 6] = [
-    Swatch { name: "Ink", rgb: 0xE6E9F0 },
-    Swatch { name: "Slate", rgb: 0x334155 },
-    Swatch { name: "Coral", rgb: 0xF87171 },
-    Swatch { name: "Amber", rgb: 0xFBBF24 },
-    Swatch { name: "Emerald", rgb: 0x34D399 },
-    Swatch { name: "Sky", rgb: 0x60A5FA },
+    Swatch { name: "Ink", rgb: 0x1E1E1E },
+    Swatch { name: "Red", rgb: 0xE03131 },
+    Swatch { name: "Green", rgb: 0x2F9E44 },
+    Swatch { name: "Blue", rgb: 0x1971C2 },
+    Swatch { name: "Amber", rgb: 0xF08C00 },
+    Swatch { name: "Violet", rgb: 0x6741D9 },
 ];
 
-pub const STROKE_WIDTHS: [(f32, &str); 3] = [(2.0, "S"), (3.5, "M"), (6.0, "L")];
+pub const STROKE_WIDTHS: [(f32, &str); 3] = [(1.75, "Thin"), (3.0, "Bold"), (5.0, "Heavy")];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Style {
@@ -86,7 +86,7 @@ impl Default for Style {
             stroke_color: format_hex(PALETTE[0].rgb),
             stroke_width: STROKE_WIDTHS[0].0,
             filled: false,
-            rough: false,
+            rough: true,
         }
     }
 }
@@ -97,7 +97,7 @@ pub fn format_hex(rgb: u32) -> String {
 
 pub fn parse_hex_rgb(hex: &str) -> u32 {
     let s = hex.trim().trim_start_matches('#');
-    u32::from_str_radix(s, 16).unwrap_or(0xE6E9F0) & 0xFFFFFF
+    u32::from_str_radix(s, 16).unwrap_or(0x1E1E1E) & 0xFFFFFF
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -488,8 +488,8 @@ mod tests {
 
     #[test]
     fn parse_hex_roundtrip() {
-        assert_eq!(format_hex(parse_hex_rgb("#f87171")), "#f87171");
-        assert_eq!(parse_hex_rgb("invalid"), 0xE6E9F0);
+        assert_eq!(format_hex(parse_hex_rgb("#e03131")), "#e03131");
+        assert_eq!(parse_hex_rgb("invalid"), 0x1E1E1E);
     }
 
     #[test]

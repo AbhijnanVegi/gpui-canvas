@@ -156,7 +156,7 @@ impl CanvasApp {
             hovered_handle: None,
             file_path,
             dirty: false,
-            dark_mode: true,
+            dark_mode: false,
             toast,
             last_viewport_size: Vec2::new(1280.0, 800.0),
             last_mouse_screen: Vec2::new(640.0, 400.0),
@@ -183,6 +183,10 @@ impl CanvasApp {
 
     pub fn is_editing_text(&self) -> bool {
         self.text_edit.is_some()
+    }
+
+    pub fn show_inspector(&self) -> bool {
+        !self.is_editing_text() && (!self.selected_ids.is_empty() || self.tool != Tool::Select)
     }
 
     pub fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
@@ -1458,11 +1462,11 @@ impl Render for CanvasApp {
             .child(ui::render_file_badge(self, &theme))
             .child(ui::render_toolbar(self, &theme, cx))
             .child(ui::render_actions(self, &theme, cx))
-            .when(!self.selected_ids.is_empty() && !self.is_editing_text(), |d| {
-                d.child(ui::render_selection_bar(self, &theme, cx))
+            .when(self.show_inspector(), |d| {
+                d.child(ui::render_inspector(self, &theme, cx))
             })
-            .child(ui::render_style_bar(self, &theme, cx))
-            .child(ui::render_zoom_bar(self, &theme, cx))
+            .child(ui::render_bottom_left_controls(self, &theme, cx))
+            .child(ui::render_status_pill(self, &theme))
             .when_some(self.active_toast().cloned(), |d, toast| {
                 d.child(ui::render_toast(&toast, &theme))
             })

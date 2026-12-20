@@ -23,6 +23,7 @@ pub struct CanvasTheme {
     pub origin_axis: Hsla,
     pub panel_bg: Hsla,
     pub panel_border: Hsla,
+    pub surface_subtle: Hsla,
     pub surface_hover: Hsla,
     pub surface_active: Hsla,
     pub text: Hsla,
@@ -31,59 +32,70 @@ pub struct CanvasTheme {
     pub selection: Hsla,
     pub marquee_fill: Hsla,
     pub hover_outline: Hsla,
+    pub danger: Hsla,
+    pub danger_bg: Hsla,
 }
 
 impl CanvasTheme {
     pub fn dark() -> Self {
         Self {
             dark: true,
-            bg_hex: "#16171b",
-            bg: rgb(0x16171b).into(),
-            grid_dot: rgb(0x3a3f4b).alpha(0.55).into(),
-            origin_axis: rgb(0x60a5fa).alpha(0.26).into(),
-            panel_bg: rgb(0x202229).alpha(0.95).into(),
-            panel_border: rgb(0x363a47).into(),
-            surface_hover: rgb(0x2e323d).into(),
-            surface_active: rgb(0x60a5fa).alpha(0.22).into(),
-            text: rgb(0xecedf2).into(),
-            text_muted: rgb(0x959cb2).into(),
-            accent: rgb(0x60a5fa).into(),
-            selection: rgb(0x60a5fa).into(),
-            marquee_fill: rgb(0x60a5fa).alpha(0.14).into(),
-            hover_outline: rgb(0x60a5fa).alpha(0.42).into(),
+            bg_hex: "#121212",
+            bg: rgb(0x121212).into(),
+            grid_dot: rgb(0x3a3a44).alpha(0.55).into(),
+            origin_axis: rgb(0xa8a5ff).alpha(0.24).into(),
+            panel_bg: rgb(0x232329).alpha(0.96).into(),
+            panel_border: rgb(0x363642).into(),
+            surface_subtle: rgb(0x2c2c35).into(),
+            surface_hover: rgb(0x32323d).into(),
+            surface_active: rgb(0x403e6a).into(),
+            text: rgb(0xececf2).into(),
+            text_muted: rgb(0x9a9ab0).into(),
+            accent: rgb(0xb8b5ff).into(),
+            selection: rgb(0x8b87f5).into(),
+            marquee_fill: rgb(0x8b87f5).alpha(0.14).into(),
+            hover_outline: rgb(0x8b87f5).alpha(0.45).into(),
+            danger: rgb(0xf87171).into(),
+            danger_bg: rgb(0xef4444).alpha(0.18).into(),
         }
     }
 
     pub fn light() -> Self {
         Self {
             dark: false,
-            bg_hex: "#fcfcfd",
-            bg: rgb(0xfcfcfd).into(),
-            grid_dot: rgb(0xd0d7e2).alpha(0.85).into(),
-            origin_axis: rgb(0x2563eb).alpha(0.22).into(),
-            panel_bg: rgb(0xffffff).alpha(0.96).into(),
-            panel_border: rgb(0xe4e7ee).into(),
-            surface_hover: rgb(0xf1f5f9).into(),
-            surface_active: rgb(0x6965db).alpha(0.13).into(),
+            bg_hex: "#ffffff",
+            bg: rgb(0xffffff).into(),
+            grid_dot: rgb(0xd8dce3).alpha(0.9).into(),
+            origin_axis: rgb(0x6965db).alpha(0.2).into(),
+            panel_bg: rgb(0xffffff).alpha(0.98).into(),
+            panel_border: rgb(0xe6e7ec).into(),
+            surface_subtle: rgb(0xf5f5f7).into(),
+            surface_hover: rgb(0xf1f0ff).into(),
+            surface_active: rgb(0xe0dfff).into(),
             text: rgb(0x1b1b1f).into(),
-            text_muted: rgb(0x6b7280).into(),
+            text_muted: rgb(0x767686).into(),
             accent: rgb(0x5b57d1).into(),
-            selection: rgb(0x5b57d1).into(),
-            marquee_fill: rgb(0x5b57d1).alpha(0.10).into(),
-            hover_outline: rgb(0x5b57d1).alpha(0.38).into(),
+            selection: rgb(0x6965db).into(),
+            marquee_fill: rgb(0x6965db).alpha(0.08).into(),
+            hover_outline: rgb(0x6965db).alpha(0.35).into(),
+            danger: rgb(0xc92a2a).into(),
+            danger_bg: rgb(0xffe3e3).into(),
         }
     }
 }
 
-pub fn stroke_hsla(hex: &str, theme: &CanvasTheme) -> Hsla {
-    let val = parse_hex_rgb(hex);
-    if !theme.dark && val == 0xe6e9f0 {
+pub fn swatch_hsla(rgb_val: u32, theme: &CanvasTheme) -> Hsla {
+    if theme.dark && (rgb_val == 0x1e1e1e || rgb_val == 0x1e293b) {
+        rgb(0xf1f1f4).into()
+    } else if !theme.dark && (rgb_val == 0xe6e9f0 || rgb_val == 0xf1f1f4) {
         rgb(0x1e1e1e).into()
-    } else if theme.dark && (val == 0x1e293b || val == 0x1e1e1e) {
-        rgb(0xe6e9f0).into()
     } else {
-        rgb(val).into()
+        rgb(rgb_val).into()
     }
+}
+
+pub fn stroke_hsla(hex: &str, theme: &CanvasTheme) -> Hsla {
+    swatch_hsla(parse_hex_rgb(hex), theme)
 }
 
 pub struct ActiveTextRender {
@@ -284,6 +296,59 @@ fn add_rough_line(
     builder.curve_to(point(px(sb.x), px(sb.y)), point(px(sc.x), px(sc.y)));
 }
 
+/// Subtle diagonal Excalidraw-style hachure lines clipped mathematically to `rect`.
+fn paint_rect_hachure(
+    rect: Rect,
+    vp: Viewport,
+    color: Hsla,
+    sw: f32,
+    seed: u64,
+    window: &mut Window,
+) {
+    let r = rect.normalized();
+    let pad = 3.0;
+    if r.w < pad * 3.0 || r.h < pad * 3.0 {
+        return;
+    }
+    let left = r.left() + pad;
+    let right = r.right() - pad;
+    let top = r.top() + pad;
+    let bottom = r.bottom() - pad;
+    let w = right - left;
+    let h = bottom - top;
+    let spacing = (9.0_f32).max(12.0 / vp.zoom.max(0.5));
+    if (w + h) / spacing > 120.0 {
+        return;
+    }
+
+    let mut builder = stroke_builder((sw * 0.52).max(0.8));
+    let mut c = spacing * 0.5;
+    let mut idx = 0_u64;
+    while c < w + h {
+        // Line x - left + y - top = c  =>  45° bottom-left to top-right
+        let x1 = left + (c - h).max(0.0);
+        let y1 = top + c.min(h);
+        let x2 = left + c.min(w);
+        let y2 = top + (c - w).max(0.0);
+        let s = Vec2::new(x1, y1);
+        let e = Vec2::new(x2, y2);
+        if s.distance(e) > 2.0 {
+            add_rough_line(&mut builder, s, e, vp, seed.wrapping_add(idx * 19 + 300), 1.1);
+        }
+        c += spacing;
+        idx += 1;
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(
+            path,
+            Hsla {
+                a: color.a * 0.28,
+                ..color
+            },
+        );
+    }
+}
+
 fn paint_element(
     el: &Element,
     vp: Viewport,
@@ -313,11 +378,15 @@ fn paint_element(
                     window.paint_quad(quad(
                         Bounds::new(point(px(tl.x), px(tl.y)), size(px(w), px(h))),
                         px(radius),
-                        fill_color,
+                        Hsla {
+                            a: color.a * if theme.dark { 0.14 } else { 0.09 },
+                            ..color
+                        },
                         px(0.0),
                         gpui::transparent_black(),
                         Default::default(),
                     ));
+                    paint_rect_hachure(r, vp, color, sw, seed, window);
                 }
                 let amp = 2.4;
                 let pts = [
@@ -695,7 +764,7 @@ fn paint_selection(
 
     let pad_world = selection_pad_world(vp);
     let handle_fill: Hsla = if theme.dark {
-        rgb(0x1d1f26).into()
+        rgb(0x1b1b22).into()
     } else {
         rgb(0xffffff).into()
     };
