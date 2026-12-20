@@ -17,7 +17,6 @@ pub enum Icon {
     Duplicate,
     Trash,
     Save,
-    Folder,
     ExportSvg,
     Sun,
     Moon,
@@ -319,19 +318,6 @@ pub fn icon(kind: Icon, px_size: f32, color: Hsla) -> impl IntoElement {
                         b.line_to(pt(0.32, 0.58));
                         b.line_to(pt(0.70, 0.58));
                         b.line_to(pt(0.70, 0.84));
-                        if let Ok(p) = b.build() {
-                            window.paint_path(p, color);
-                        }
-                    }
-                    Icon::Folder => {
-                        let mut b = stroke(sw);
-                        b.move_to(pt(0.14, 0.28));
-                        b.line_to(pt(0.40, 0.28));
-                        b.line_to(pt(0.48, 0.38));
-                        b.line_to(pt(0.86, 0.38));
-                        b.line_to(pt(0.86, 0.80));
-                        b.line_to(pt(0.14, 0.80));
-                        b.close();
                         if let Ok(p) = b.build() {
                             window.paint_path(p, color);
                         }

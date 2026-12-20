@@ -12,9 +12,9 @@ use crate::hit_test::{
     Handle, apply_resize_handle, hit_test_handles, hit_test_marquee, hit_test_scene,
 };
 use crate::io::{
-    SavedDiagram, default_svg_path, diagrams_dir, export_svg_to_file, list_saved_diagrams,
-    load_scene, new_diagram_path, parse_clipboard_elements, save_scene,
-    serialize_clipboard_elements,
+    AppSettings, SavedDiagram, default_svg_path, diagrams_dir, export_svg_to_file,
+    list_saved_diagrams, load_scene, load_settings, new_diagram_path, parse_clipboard_elements,
+    save_scene, save_settings, serialize_clipboard_elements,
 };
 use crate::render::{ActiveTextRender, CanvasTheme, RenderSnapshot, canvas_layer, selection_pad_world};
 use crate::scene::{
@@ -146,6 +146,8 @@ impl CanvasApp {
             (Scene::default(), None)
         };
 
+        let settings = load_settings();
+
         Self {
             focus_handle,
             scene,
@@ -161,7 +163,7 @@ impl CanvasApp {
             dirty: false,
             menu_open: false,
             recent_diagrams: Vec::new(),
-            dark_mode: false,
+            dark_mode: settings.dark_mode,
             toast,
             last_viewport_size: Vec2::new(1280.0, 800.0),
             last_mouse_screen: Vec2::new(640.0, 400.0),
@@ -470,6 +472,11 @@ impl CanvasApp {
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.dark_mode = !self.dark_mode;
+        if let Err(err) = save_settings(&AppSettings {
+            dark_mode: self.dark_mode,
+        }) {
+            self.show_toast(format!("Failed to save theme: {err}"), true);
+        }
         cx.notify();
     }
 

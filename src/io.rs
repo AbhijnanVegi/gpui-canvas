@@ -43,6 +43,41 @@ pub fn diagrams_dir() -> PathBuf {
     base.join("gpui-canvas")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub dark_mode: bool,
+}
+
+pub fn settings_path() -> PathBuf {
+    diagrams_dir().join("settings.json")
+}
+
+pub fn load_settings() -> AppSettings {
+    let path = settings_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return AppSettings::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<()> {
+    let path = settings_path();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(settings).context("failed to serialize settings")?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, json)
+        .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+    fs::rename(&tmp_path, &path)
+        .with_context(|| format!("failed to move temp file into {}", path.display()))?;
+    Ok(())
+}
+
 pub fn default_scene_path() -> PathBuf {
     diagrams_dir().join("scene.json")
 }
@@ -64,6 +99,9 @@ pub fn list_saved_diagrams(dir: &Path) -> Vec<SavedDiagram> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some("settings.json") {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -497,5 +535,13 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert!(list.iter().any(|d| d.name == "diagram-1" && d.element_count == 1));
         assert!(list.iter().any(|d| d.name == "diagram-2" && d.element_count == 0));
+    }
+
+    #[test]
+    fn settings_json_roundtrip() {
+        let s = AppSettings { dark_mode: true };
+        let encoded = serde_json::to_string(&s).expect("encode");
+        let decoded: AppSettings = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, s);
     }
 }

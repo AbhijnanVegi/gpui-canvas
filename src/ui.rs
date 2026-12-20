@@ -492,7 +492,7 @@ pub fn render_toolbar(
         .child(panel)
 }
 
-/// Compact top-right icon utility pill (Paste, Save, Load, Export SVG, Theme).
+/// Compact top-right utility pill (Paste & Theme toggle; file actions live in the menu).
 pub fn render_actions(
     app: &CanvasApp,
     theme: &CanvasTheme,
@@ -509,16 +509,6 @@ pub fn render_actions(
         .gap(px(2.0))
         .child(icon_btn("btn-paste", Icon::Paste, true, theme, cx, |t, cx| {
             t.paste_from_clipboard(cx);
-        }))
-        .child(v_sep(theme))
-        .child(icon_btn("btn-save", Icon::Save, true, theme, cx, |t, cx| {
-            t.save_to_disk(cx);
-        }))
-        .child(icon_btn("btn-load", Icon::Folder, true, theme, cx, |t, cx| {
-            t.load_from_disk(cx);
-        }))
-        .child(icon_btn("btn-svg", Icon::ExportSvg, true, theme, cx, |t, cx| {
-            t.export_svg(cx);
         }))
         .child(v_sep(theme))
         .child(icon_btn("btn-theme", theme_icon, true, theme, cx, |t, cx| {
