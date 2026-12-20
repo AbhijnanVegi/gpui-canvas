@@ -7,7 +7,7 @@ use crate::geometry::{Rect, Vec2, Viewport};
 use crate::hit_test::handle_positions;
 use crate::io::arrowhead_points;
 use crate::scene::{
-    Element, ElementKind, Style, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, parse_hex_rgb,
+    Element, ElementKind, FontFamily, Style, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, parse_hex_rgb,
 };
 
 pub fn selection_pad_world(vp: Viewport) -> f32 {
@@ -547,7 +547,16 @@ fn paint_element(
             content,
             font_size,
         } => {
-            paint_multiline_text(*position, content, *font_size, color, vp, window, cx);
+            paint_multiline_text(
+                *position,
+                content,
+                *font_size,
+                el.style.font_family,
+                color,
+                vp,
+                window,
+                cx,
+            );
         }
     }
 }
@@ -607,6 +616,7 @@ fn paint_multiline_text(
     position: Vec2,
     content: &str,
     font_size_world: f32,
+    family: FontFamily,
     color: Hsla,
     vp: Viewport,
     window: &mut Window,
@@ -615,7 +625,7 @@ fn paint_multiline_text(
     let font_size = px((font_size_world * vp.zoom).clamp(6.0, 220.0));
     let line_height =
         px((font_size_world * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE) * vp.zoom).clamp(8.0, 280.0));
-    let text_font = font("sans-serif");
+    let text_font = font(family.gpui_name());
     let origin = vp.world_to_screen(position);
 
     for (i, line_str) in content.split('\n').enumerate() {
@@ -657,7 +667,7 @@ fn paint_active_text(
     let line_height =
         px((text.font_size * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE) * vp.zoom).clamp(10.0, 280.0));
     let origin = vp.world_to_screen(text.position);
-    let text_font = font("sans-serif");
+    let text_font = font(text.style.font_family.gpui_name());
 
     let lines: Vec<&str> = text.content.split('\n').collect();
     let mut max_w = 120.0 * vp.zoom;

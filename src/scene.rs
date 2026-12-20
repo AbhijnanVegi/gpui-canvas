@@ -18,28 +18,6 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub fn label(self) -> &'static str {
-        match self {
-            Tool::Select => "Select",
-            Tool::Rect => "Rect",
-            Tool::Ellipse => "Ellipse",
-            Tool::Freehand => "Pen",
-            Tool::Arrow => "Arrow",
-            Tool::Text => "Text",
-        }
-    }
-
-    pub fn shortcut(self) -> &'static str {
-        match self {
-            Tool::Select => "V",
-            Tool::Rect => "R",
-            Tool::Ellipse => "E",
-            Tool::Freehand => "P",
-            Tool::Arrow => "A",
-            Tool::Text => "T",
-        }
-    }
-
     pub const ALL: [Tool; 6] = [
         Tool::Select,
         Tool::Rect,
@@ -48,6 +26,43 @@ impl Tool {
         Tool::Arrow,
         Tool::Text,
     ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontFamily {
+    #[default]
+    Hand,
+    Sans,
+    Mono,
+}
+
+impl FontFamily {
+    pub const ALL: [FontFamily; 3] = [FontFamily::Hand, FontFamily::Sans, FontFamily::Mono];
+
+    pub fn gpui_name(self) -> &'static str {
+        match self {
+            FontFamily::Hand => "Excalifont",
+            FontFamily::Sans => "sans-serif",
+            FontFamily::Mono => "monospace",
+        }
+    }
+
+    pub fn svg_family(self) -> &'static str {
+        match self {
+            FontFamily::Hand => "Excalifont, Virgil, cursive, sans-serif",
+            FontFamily::Sans => "sans-serif",
+            FontFamily::Mono => "monospace",
+        }
+    }
+
+    pub fn sample(self) -> &'static str {
+        match self {
+            FontFamily::Hand => "Aa",
+            FontFamily::Sans => "Aa",
+            FontFamily::Mono => "</>",
+        }
+    }
 }
 
 /// Curated high-contrast stroke palette (ARGB-less `0xRRGGBB` hex integers).
@@ -78,6 +93,9 @@ pub struct Style {
     /// Excalidraw-inspired deterministic hand-drawn wobble for shapes and arrows.
     #[serde(default)]
     pub rough: bool,
+    /// Font family used for text labels (defaults to Excalifont).
+    #[serde(default)]
+    pub font_family: FontFamily,
 }
 
 impl Default for Style {
@@ -87,6 +105,7 @@ impl Default for Style {
             stroke_width: STROKE_WIDTHS[0].0,
             filled: false,
             rough: true,
+            font_family: FontFamily::Hand,
         }
     }
 }

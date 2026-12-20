@@ -17,7 +17,7 @@ use crate::io::{
 };
 use crate::render::{ActiveTextRender, CanvasTheme, RenderSnapshot, canvas_layer, selection_pad_world};
 use crate::scene::{
-    Element, ElementKind, History, Scene, Style, TEXT_FONT_SIZE, Tool, format_hex,
+    Element, ElementKind, FontFamily, History, Scene, Style, TEXT_FONT_SIZE, Tool, format_hex,
 };
 use crate::ui;
 
@@ -284,6 +284,32 @@ impl CanvasApp {
             self.dirty = true;
         }
         cx.notify();
+    }
+
+    pub fn set_font_family(&mut self, family: FontFamily, cx: &mut Context<Self>) {
+        self.style.font_family = family;
+        if let Some(edit) = &mut self.text_edit {
+            edit.style.font_family = family;
+        }
+        if !self.selected_ids.is_empty() && self.text_edit.is_none() {
+            self.record_history();
+            let ids = self.selected_ids.clone();
+            for id in ids {
+                if let Some(el) = self.scene.find_mut(id) {
+                    el.style.font_family = family;
+                }
+            }
+            self.dirty = true;
+        }
+        cx.notify();
+    }
+
+    pub fn selected_is_text(&self) -> bool {
+        self.selected_ids.iter().any(|id| {
+            self.scene
+                .find(*id)
+                .is_some_and(|el| matches!(el.kind, ElementKind::Text { .. }))
+        })
     }
 
     pub fn toggle_arrowhead(&mut self, cx: &mut Context<Self>) {

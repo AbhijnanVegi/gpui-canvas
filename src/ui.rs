@@ -6,7 +6,7 @@ use gpui::{
 use crate::app::{CanvasApp, Toast, file_name};
 use crate::icons::{Icon, icon};
 use crate::render::{CanvasTheme, swatch_hsla};
-use crate::scene::{PALETTE, STROKE_WIDTHS, Tool, parse_hex_rgb};
+use crate::scene::{FontFamily, PALETTE, STROKE_WIDTHS, Tool, parse_hex_rgb};
 
 pub fn render_empty_hint(theme: &CanvasTheme) -> impl IntoElement {
     div()
@@ -40,9 +40,9 @@ pub fn render_empty_hint(theme: &CanvasTheme) -> impl IntoElement {
                         .child(
                             div()
                                 .text_2xl()
-                                .font_weight(FontWeight::BOLD)
+                                .font_family("Excalifont")
                                 .text_color(theme.text)
-                                .opacity(0.85)
+                                .opacity(0.88)
                                 .child("gpui-canvas"),
                         ),
                 )
@@ -266,6 +266,8 @@ pub fn render_inspector(
     let filled = app.style.filled;
     let rough = app.style.rough;
     let show_arrow = app.tool == Tool::Arrow || app.selected_is_arrow();
+    let show_font = app.tool == Tool::Text || app.selected_is_text();
+    let active_font = app.style.font_family;
     let arrowhead = app.active_arrowhead();
     let has_selection = !app.selected_ids.is_empty();
 
@@ -421,6 +423,63 @@ pub fn render_inspector(
                     )),
             ),
         )
+        // Font family (when text tool or text element selected)
+        .when(show_font, |d| {
+            d.child(
+                inspector_section("Font family", theme).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .children({
+                            let mut btns = Vec::with_capacity(FontFamily::ALL.len());
+                            for (idx, fam) in FontFamily::ALL.into_iter().enumerate() {
+                                let selected = active_font == fam;
+                                let fg = if selected { theme.accent } else { theme.text };
+                                let id = match idx {
+                                    0 => "font-hand",
+                                    1 => "font-sans",
+                                    _ => "font-mono",
+                                };
+                                btns.push(
+                                    div()
+                                        .id(id)
+                                        .w(px(40.0))
+                                        .h(px(30.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .font_family(fam.gpui_name())
+                                        .text_sm()
+                                        .text_color(fg)
+                                        .bg(if selected {
+                                            theme.surface_active
+                                        } else {
+                                            theme.surface_subtle
+                                        })
+                                        .border_1()
+                                        .border_color(if selected {
+                                            theme.selection
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .when(!selected, |el| el.hover(|s| s.bg(theme.surface_hover)))
+                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_font_family(fam, cx);
+                                        }))
+                                        .child(fam.sample()),
+                                );
+                            }
+                            btns
+                        }),
+                ),
+            )
+        })
         // Arrowhead style (only when arrow tool or arrow element selected)
         .when(show_arrow, |d| {
             d.child(

@@ -204,8 +204,9 @@ fn write_element_svg(out: &mut String, el: &Element) {
             font_size,
         } => {
             let line_h = font_size * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE);
+            let family = el.style.font_family.svg_family();
             out.push_str(&format!(
-                r#"  <text x="{:.1}" y="{:.1}" fill="{stroke}" font-family="sans-serif" font-size="{font_size:.1}">"#,
+                r#"  <text x="{:.1}" y="{:.1}" fill="{stroke}" font-family="{family}" font-size="{font_size:.1}">"#,
                 position.x,
                 position.y + *font_size,
             ));
@@ -286,6 +287,7 @@ mod tests {
                 stroke_width: 3.5,
                 filled: true,
                 rough: false,
+                font_family: crate::scene::FontFamily::Hand,
             },
         );
         scene.push_element(
@@ -323,6 +325,7 @@ mod tests {
                 stroke_width: 2.0,
                 filled: true,
                 rough: false,
+                font_family: crate::scene::FontFamily::Hand,
             },
         );
         scene.push_element(

@@ -23,6 +23,12 @@ fn main() {
         .unwrap_or_else(default_scene_path);
 
     gpui_platform::application().run(move |cx: &mut App| {
+        if let Err(err) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/Excalifont-Regular.ttf") as &[u8],
+        )]) {
+            eprintln!("warning: failed to load bundled Excalifont: {err}");
+        }
+
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         let path_for_view = scene_path.clone();
 
