@@ -125,6 +125,12 @@ impl Rect {
             && a.top() <= b.bottom()
             && a.bottom() >= b.top()
     }
+
+    /// Excalidraw-style adaptive corner radius for rounded rectangles (in world units).
+    pub fn corner_radius(self) -> f32 {
+        let r = self.normalized();
+        (r.w.min(r.h) * 0.18).min(24.0).max(0.0)
+    }
 }
 
 /// Infinite canvas camera mapping between world space and screen space.
@@ -297,6 +303,24 @@ mod tests {
         assert!(approx(dist_to_segment(Vec2::new(5.0, 3.0), a, b), 3.0));
         assert!(approx(dist_to_segment(Vec2::new(-4.0, 0.0), a, b), 4.0));
         assert!(approx(dist_to_segment(Vec2::new(13.0, 4.0), a, b), 5.0));
+    }
+
+    #[test]
+    fn rect_corner_radius_adapts() {
+        let small = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 40.0,
+            h: 20.0,
+        };
+        assert!(approx(small.corner_radius(), 3.6));
+        let large = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 300.0,
+            h: 200.0,
+        };
+        assert!(approx(large.corner_radius(), 24.0));
     }
 
     #[test]

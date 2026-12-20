@@ -296,9 +296,119 @@ fn add_rough_line(
     builder.curve_to(point(px(sb.x), px(sb.y)), point(px(sc.x), px(sc.y)));
 }
 
+/// Draws a hand-drawn rounded rectangle using subtly wobbled edges and rounded corners.
+fn add_rough_rounded_rect(
+    builder: &mut PathBuilder,
+    rect: Rect,
+    radius: f32,
+    vp: Viewport,
+    seed: u64,
+    amp: f32,
+) {
+    let r = rect.normalized();
+    let rad = radius.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+    let l = r.left();
+    let rt = r.right();
+    let t = r.top();
+    let b = r.bottom();
+
+    // Helper to append a subtly bowed straight edge without restarting the subpath.
+    let seg_edge = |builder: &mut PathBuilder, a: Vec2, z: Vec2, s: u64| {
+        let len = a.distance(z);
+        let seg_amp = amp.min(len * 0.045);
+        let mid = Vec2::new((a.x + z.x) * 0.5, (a.y + z.y) * 0.5);
+        let inv = if len > 1e-3 { 1.0 / len } else { 0.0 };
+        let nx = -(z.y - a.y) * inv;
+        let ny = (z.x - a.x) * inv;
+        let ctrl = Vec2::new(
+            mid.x + nx * jitter(s, 1) * seg_amp * 1.35,
+            mid.y + ny * jitter(s, 2) * seg_amp * 1.35,
+        );
+        let sc = vp.world_to_screen(ctrl);
+        let sz = vp.world_to_screen(Vec2::new(
+            z.x + jitter(s, 3) * seg_amp * 0.35,
+            z.y + jitter(s, 4) * seg_amp * 0.35,
+        ));
+        builder.curve_to(point(px(sz.x), px(sz.y)), point(px(sc.x), px(sc.y)));
+    };
+
+    let corner = |builder: &mut PathBuilder, c: Vec2, to: Vec2, s: u64| {
+        let c_amp = (amp * 0.3).min(rad * 0.12);
+        let sc = vp.world_to_screen(Vec2::new(
+            c.x + jitter(s, 5) * c_amp,
+            c.y + jitter(s, 6) * c_amp,
+        ));
+        let st = vp.world_to_screen(Vec2::new(
+            to.x + jitter(s, 7) * c_amp,
+            to.y + jitter(s, 8) * c_amp,
+        ));
+        builder.curve_to(point(px(st.x), px(st.y)), point(px(sc.x), px(sc.y)));
+    };
+
+    let start = vp.world_to_screen(Vec2::new(l + rad, t));
+    builder.move_to(point(px(start.x), px(start.y)));
+
+    // Top edge + TR corner
+    seg_edge(builder, Vec2::new(l + rad, t), Vec2::new(rt - rad, t), seed);
+    if rad > 0.5 {
+        corner(
+            builder,
+            Vec2::new(rt, t),
+            Vec2::new(rt, t + rad),
+            seed.wrapping_add(11),
+        );
+    }
+    // Right edge + BR corner
+    seg_edge(
+        builder,
+        Vec2::new(rt, t + rad),
+        Vec2::new(rt, b - rad),
+        seed.wrapping_add(23),
+    );
+    if rad > 0.5 {
+        corner(
+            builder,
+            Vec2::new(rt, b),
+            Vec2::new(rt - rad, b),
+            seed.wrapping_add(37),
+        );
+    }
+    // Bottom edge + BL corner
+    seg_edge(
+        builder,
+        Vec2::new(rt - rad, b),
+        Vec2::new(l + rad, b),
+        seed.wrapping_add(47),
+    );
+    if rad > 0.5 {
+        corner(
+            builder,
+            Vec2::new(l, b),
+            Vec2::new(l, b - rad),
+            seed.wrapping_add(59),
+        );
+    }
+    // Left edge + TL corner
+    seg_edge(
+        builder,
+        Vec2::new(l, b - rad),
+        Vec2::new(l, t + rad),
+        seed.wrapping_add(71),
+    );
+    if rad > 0.5 {
+        corner(
+            builder,
+            Vec2::new(l, t),
+            Vec2::new(l + rad, t),
+            seed.wrapping_add(83),
+        );
+    }
+}
+
 /// Subtle diagonal Excalidraw-style hachure lines clipped mathematically to `rect`.
 fn paint_rect_hachure(
     rect: Rect,
+    radius: f32,
     vp: Viewport,
     color: Hsla,
     sw: f32,
@@ -316,15 +426,17 @@ fn paint_rect_hachure(
     let bottom = r.bottom() - pad;
     let w = right - left;
     let h = bottom - top;
+    let corner_skip = (radius * 0.65).max(0.0);
     let spacing = (9.0_f32).max(12.0 / vp.zoom.max(0.5));
     if (w + h) / spacing > 120.0 {
         return;
     }
 
     let mut builder = stroke_builder((sw * 0.52).max(0.8));
-    let mut c = spacing * 0.5;
+    let mut c = spacing * 0.5 + corner_skip;
+    let end_c = w + h - corner_skip;
     let mut idx = 0_u64;
-    while c < w + h {
+    while c < end_c {
         // Line x - left + y - top = c  =>  45° bottom-left to top-right
         let x1 = left + (c - h).max(0.0);
         let y1 = top + c.min(h);
@@ -371,7 +483,8 @@ fn paint_element(
             let tl = vp.world_to_screen(Vec2::new(r.x, r.y));
             let w = r.w * vp.zoom;
             let h = r.h * vp.zoom;
-            let radius = (8.0 * vp.zoom).min(w.min(h) * 0.5).max(0.0);
+            let world_rad = r.corner_radius();
+            let radius = world_rad * vp.zoom;
 
             if rough && r.w > 2.0 && r.h > 2.0 {
                 if el.style.filled {
@@ -386,34 +499,28 @@ fn paint_element(
                         gpui::transparent_black(),
                         Default::default(),
                     ));
-                    paint_rect_hachure(r, vp, color, sw, seed, window);
+                    paint_rect_hachure(r, world_rad, vp, color, sw, seed, window);
                 }
-                let amp = 2.4;
-                let pts = [
-                    Vec2::new(r.left(), r.top()),
-                    Vec2::new(r.right(), r.top()),
-                    Vec2::new(r.right(), r.bottom()),
-                    Vec2::new(r.left(), r.bottom()),
-                ];
+                let amp = 2.1;
                 for pass in 0..2_u64 {
-                    let mut builder = stroke_builder(if pass == 0 { sw } else { (sw * 0.65).max(0.8) });
-                    for i in 0..4 {
-                        let a = pts[i];
-                        let b = pts[(i + 1) % 4];
-                        add_rough_line(
-                            &mut builder,
-                            a,
-                            b,
-                            vp,
-                            seed.wrapping_add(pass * 97 + i as u64 * 13),
-                            amp,
-                        );
-                    }
+                    let mut builder =
+                        stroke_builder(if pass == 0 { sw } else { (sw * 0.65).max(0.8) });
+                    add_rough_rounded_rect(
+                        &mut builder,
+                        r,
+                        world_rad,
+                        vp,
+                        seed.wrapping_add(pass * 97),
+                        amp,
+                    );
                     if let Ok(path) = builder.build() {
                         let c = if pass == 0 {
                             color
                         } else {
-                            Hsla { a: color.a * 0.55, ..color }
+                            Hsla {
+                                a: color.a * 0.55,
+                                ..color
+                            }
                         };
                         window.paint_path(path, c);
                     }

@@ -137,8 +137,9 @@ fn write_element_svg(out: &mut String, el: &Element) {
     match &el.kind {
         ElementKind::Rect { rect } => {
             let r = rect.normalized();
+            let rad = r.corner_radius();
             out.push_str(&format!(
-                r#"  <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="6" fill="{fill}"{fill_opacity} stroke="{stroke}" stroke-width="{sw:.1}"/>"#,
+                r#"  <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rad:.1}" ry="{rad:.1}" fill="{fill}"{fill_opacity} stroke="{stroke}" stroke-width="{sw:.1}"/>"#,
                 r.x, r.y, r.w, r.h,
             ));
             out.push('\n');
