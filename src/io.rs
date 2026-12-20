@@ -1,0 +1,340 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+use crate::geometry::Vec2;
+use crate::scene::{Element, ElementKind, Scene, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT};
+
+pub fn default_scene_path() -> PathBuf {
+    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("gpui-canvas").join("scene.json")
+}
+
+pub fn default_svg_path(scene_path: &Path) -> PathBuf {
+    scene_path.with_extension("svg")
+}
+
+pub fn save_scene(scene: &Scene, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(scene).context("failed to serialize scene")?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, json)
+        .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+    fs::rename(&tmp_path, path)
+        .with_context(|| format!("failed to move temp file into {}", path.display()))?;
+    Ok(())
+}
+
+pub fn load_scene(path: &Path) -> Result<Scene> {
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mut scene: Scene =
+        serde_json::from_str(&raw).with_context(|| format!("invalid scene JSON in {}", path.display()))?;
+    scene.repair_next_id();
+    Ok(scene)
+}
+
+pub fn export_svg_to_file(scene: &Scene, path: &Path, bg_hex: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let svg = export_svg(scene, bg_hex);
+    fs::write(path, svg).with_context(|| format!("failed to write SVG {}", path.display()))?;
+    Ok(())
+}
+
+pub fn export_svg(scene: &Scene, bg_hex: &str) -> String {
+    let padding = 40.0;
+    let view_box = match scene.content_bounds() {
+        Some(b) => b.expand(padding),
+        None => crate::geometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 640.0,
+            h: 400.0,
+        },
+    };
+    let w = view_box.w.max(1.0);
+    let h = view_box.h.max(1.0);
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.1}" height="{h:.1}" viewBox="{x:.1} {y:.1} {w:.1} {h:.1}">"#,
+        x = view_box.x,
+        y = view_box.y,
+        w = w,
+        h = h,
+    ));
+    out.push('\n');
+    out.push_str(&format!(
+        r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" fill="{bg}"/>"#,
+        x = view_box.x,
+        y = view_box.y,
+        w = w,
+        h = h,
+        bg = bg_hex,
+    ));
+    out.push('\n');
+
+    for el in &scene.elements {
+        write_element_svg(&mut out, el);
+    }
+
+    out.push_str("</svg>\n");
+    out
+}
+
+fn write_element_svg(out: &mut String, el: &Element) {
+    let stroke = &el.style.stroke_color;
+    let sw = el.style.stroke_width;
+    let fill = if el.style.filled { stroke.as_str() } else { "none" };
+    let fill_opacity = if el.style.filled {
+        r#" fill-opacity="0.2""#
+    } else {
+        ""
+    };
+
+    match &el.kind {
+        ElementKind::Rect { rect } => {
+            let r = rect.normalized();
+            out.push_str(&format!(
+                r#"  <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="6" fill="{fill}"{fill_opacity} stroke="{stroke}" stroke-width="{sw:.1}"/>"#,
+                r.x, r.y, r.w, r.h,
+            ));
+            out.push('\n');
+        }
+        ElementKind::Ellipse { rect } => {
+            let r = rect.normalized();
+            let cx = r.x + r.w * 0.5;
+            let cy = r.y + r.h * 0.5;
+            let rx = r.w * 0.5;
+            let ry = r.h * 0.5;
+            out.push_str(&format!(
+                r#"  <ellipse cx="{cx:.1}" cy="{cy:.1}" rx="{rx:.1}" ry="{ry:.1}" fill="{fill}"{fill_opacity} stroke="{stroke}" stroke-width="{sw:.1}"/>"#,
+            ));
+            out.push('\n');
+        }
+        ElementKind::Freehand { points } => {
+            if points.is_empty() {
+                return;
+            }
+            let d = if points.len() == 1 {
+                let p = points[0];
+                format!("M {:.1} {:.1} L {:.1} {:.1}", p.x, p.y, p.x + 0.1, p.y)
+            } else {
+                let mut d = format!("M {:.1} {:.1}", points[0].x, points[0].y);
+                for win in points.windows(2) {
+                    let mid = Vec2::new((win[0].x + win[1].x) * 0.5, (win[0].y + win[1].y) * 0.5);
+                    d.push_str(&format!(
+                        " Q {:.1} {:.1} {:.1} {:.1}",
+                        win[0].x, win[0].y, mid.x, mid.y
+                    ));
+                }
+                if let Some(last) = points.last() {
+                    d.push_str(&format!(" L {:.1} {:.1}", last.x, last.y));
+                }
+                d
+            };
+            out.push_str(&format!(
+                r#"  <path d="{d}" fill="none" stroke="{stroke}" stroke-width="{sw:.1}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            ));
+            out.push('\n');
+        }
+        ElementKind::Arrow {
+            start,
+            end,
+            arrowhead,
+        } => {
+            out.push_str(&format!(
+                r#"  <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{stroke}" stroke-width="{sw:.1}" stroke-linecap="round"/>"#,
+                start.x, start.y, end.x, end.y,
+            ));
+            out.push('\n');
+            if *arrowhead && let Some((p1, p2)) = arrowhead_points(*start, *end, sw) {
+                out.push_str(&format!(
+                    r#"  <polyline points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="none" stroke="{stroke}" stroke-width="{sw:.1}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+                    p1.x, p1.y, end.x, end.y, p2.x, p2.y,
+                ));
+                out.push('\n');
+            }
+        }
+        ElementKind::Text {
+            position,
+            content,
+            font_size,
+        } => {
+            let line_h = font_size * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE);
+            out.push_str(&format!(
+                r#"  <text x="{:.1}" y="{:.1}" fill="{stroke}" font-family="sans-serif" font-size="{font_size:.1}">"#,
+                position.x,
+                position.y + *font_size,
+            ));
+            for (i, line) in content.split('\n').enumerate() {
+                if i == 0 {
+                    out.push_str(&escape_xml(line));
+                } else {
+                    out.push_str(&format!(
+                        r#"<tspan x="{:.1}" dy="{line_h:.1}">{}</tspan>"#,
+                        position.x,
+                        escape_xml(line),
+                    ));
+                }
+            }
+            out.push_str("</text>\n");
+        }
+    }
+}
+
+/// Computes the two wing points of an open arrowhead ending at `end`.
+pub fn arrowhead_points(start: Vec2, end: Vec2, stroke_width: f32) -> Option<(Vec2, Vec2)> {
+    let dir = end.sub(start);
+    let len = dir.length();
+    if len < 4.0 {
+        return None;
+    }
+    let head_len = (12.0 + stroke_width * 2.0).min(len * 0.45);
+    let angle = dir.y.atan2(dir.x);
+    let spread = 0.45_f32;
+    let p1 = Vec2::new(
+        end.x - head_len * (angle - spread).cos(),
+        end.y - head_len * (angle - spread).sin(),
+    );
+    let p2 = Vec2::new(
+        end.x - head_len * (angle + spread).cos(),
+        end.y - head_len * (angle + spread).sin(),
+    );
+    Some((p1, p2))
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::Rect;
+    use crate::scene::Style;
+
+    #[test]
+    fn json_save_and_load_roundtrip() {
+        let mut scene = Scene::default();
+        scene.viewport.offset = Vec2::new(12.0, -34.0);
+        scene.viewport.zoom = 1.5;
+        scene.push_element(
+            ElementKind::Rect {
+                rect: Rect {
+                    x: 10.0,
+                    y: 20.0,
+                    w: 120.0,
+                    h: 60.0,
+                },
+            },
+            Style {
+                stroke_color: "#60a5fa".into(),
+                stroke_width: 3.5,
+                filled: true,
+            },
+        );
+        scene.push_element(
+            ElementKind::Text {
+                position: Vec2::new(24.0, 40.0),
+                content: "Hello\n<World>".into(),
+                font_size: 20.0,
+            },
+            Style::default(),
+        );
+
+        let dir = std::env::temp_dir().join(format!("gpui-canvas-test-{}", std::process::id()));
+        let path = dir.join("nested").join("scene.json");
+        save_scene(&scene, &path).expect("save");
+        let loaded = load_scene(&path).expect("load");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded, scene);
+    }
+
+    #[test]
+    fn svg_export_contains_shapes_and_escapes_xml() {
+        let mut scene = Scene::default();
+        scene.push_element(
+            ElementKind::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 100.0,
+                    h: 50.0,
+                },
+            },
+            Style {
+                stroke_color: "#34d399".into(),
+                stroke_width: 2.0,
+                filled: true,
+            },
+        );
+        scene.push_element(
+            ElementKind::Ellipse {
+                rect: Rect {
+                    x: 120.0,
+                    y: 10.0,
+                    w: 60.0,
+                    h: 40.0,
+                },
+            },
+            Style::default(),
+        );
+        scene.push_element(
+            ElementKind::Arrow {
+                start: Vec2::new(100.0, 25.0),
+                end: Vec2::new(120.0, 30.0),
+                arrowhead: true,
+            },
+            Style::default(),
+        );
+        scene.push_element(
+            ElementKind::Text {
+                position: Vec2::new(10.0, 10.0),
+                content: "A & B <C>\nLine 2".into(),
+                font_size: 20.0,
+            },
+            Style::default(),
+        );
+
+        let svg = export_svg(&scene, "#16171b");
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.contains("<rect "));
+        assert!(svg.contains("<ellipse "));
+        assert!(svg.contains("<line "));
+        assert!(svg.contains("<polyline "));
+        assert!(svg.contains("A &amp; B &lt;C&gt;"));
+        assert!(svg.contains("<tspan "));
+        assert!(svg.contains("fill-opacity=\"0.2\""));
+        assert!(svg.trim_end().ends_with("</svg>"));
+    }
+
+    #[test]
+    fn svg_export_empty_scene() {
+        let svg = export_svg(&Scene::default(), "#16171b");
+        assert!(svg.contains("viewBox=\"0.0 0.0 640.0 400.0\""));
+    }
+}

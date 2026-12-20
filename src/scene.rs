@@ -1,0 +1,407 @@
+use serde::{Deserialize, Serialize};
+
+use crate::geometry::{Rect, Vec2, Viewport};
+
+pub const SCENE_VERSION: u32 = 1;
+pub const MAX_HISTORY: usize = 100;
+pub const TEXT_FONT_SIZE: f32 = 20.0;
+pub const TEXT_LINE_HEIGHT: f32 = 26.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Rect,
+    Ellipse,
+    Freehand,
+    Arrow,
+    Text,
+}
+
+impl Tool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Rect => "Rect",
+            Tool::Ellipse => "Ellipse",
+            Tool::Freehand => "Pen",
+            Tool::Arrow => "Arrow",
+            Tool::Text => "Text",
+        }
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Tool::Select => "V",
+            Tool::Rect => "R",
+            Tool::Ellipse => "E",
+            Tool::Freehand => "P",
+            Tool::Arrow => "A",
+            Tool::Text => "T",
+        }
+    }
+
+    pub const ALL: [Tool; 6] = [
+        Tool::Select,
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Freehand,
+        Tool::Arrow,
+        Tool::Text,
+    ];
+}
+
+/// Curated high-contrast stroke palette (ARGB-less `0xRRGGBB` hex integers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Swatch {
+    pub name: &'static str,
+    pub rgb: u32,
+}
+
+pub const PALETTE: [Swatch; 6] = [
+    Swatch { name: "Ink", rgb: 0xE6E9F0 },
+    Swatch { name: "Slate", rgb: 0x334155 },
+    Swatch { name: "Coral", rgb: 0xF87171 },
+    Swatch { name: "Amber", rgb: 0xFBBF24 },
+    Swatch { name: "Emerald", rgb: 0x34D399 },
+    Swatch { name: "Sky", rgb: 0x60A5FA },
+];
+
+pub const STROKE_WIDTHS: [(f32, &str); 3] = [(2.0, "S"), (3.5, "M"), (6.0, "L")];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Style {
+    /// Hex color string like `#e6e9f0`.
+    pub stroke_color: String,
+    pub stroke_width: f32,
+    /// When true, closed shapes (Rect/Ellipse) get a translucent tint of `stroke_color`.
+    pub filled: bool,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            stroke_color: format_hex(PALETTE[0].rgb),
+            stroke_width: STROKE_WIDTHS[0].0,
+            filled: false,
+        }
+    }
+}
+
+pub fn format_hex(rgb: u32) -> String {
+    format!("#{:06x}", rgb & 0xFFFFFF)
+}
+
+pub fn parse_hex_rgb(hex: &str) -> u32 {
+    let s = hex.trim().trim_start_matches('#');
+    u32::from_str_radix(s, 16).unwrap_or(0xE6E9F0) & 0xFFFFFF
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ElementKind {
+    Rect {
+        rect: Rect,
+    },
+    Ellipse {
+        rect: Rect,
+    },
+    Freehand {
+        points: Vec<Vec2>,
+    },
+    Arrow {
+        start: Vec2,
+        end: Vec2,
+        #[serde(default = "default_true")]
+        arrowhead: bool,
+    },
+    Text {
+        position: Vec2,
+        content: String,
+        #[serde(default = "default_font_size")]
+        font_size: f32,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_font_size() -> f32 {
+    TEXT_FONT_SIZE
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Element {
+    pub id: u64,
+    pub kind: ElementKind,
+    pub style: Style,
+}
+
+impl Element {
+    pub fn translate(&mut self, delta: Vec2) {
+        match &mut self.kind {
+            ElementKind::Rect { rect } | ElementKind::Ellipse { rect } => {
+                rect.x += delta.x;
+                rect.y += delta.y;
+            }
+            ElementKind::Freehand { points } => {
+                for p in points {
+                    p.x += delta.x;
+                    p.y += delta.y;
+                }
+            }
+            ElementKind::Arrow { start, end, .. } => {
+                start.x += delta.x;
+                start.y += delta.y;
+                end.x += delta.x;
+                end.y += delta.y;
+            }
+            ElementKind::Text { position, .. } => {
+                position.x += delta.x;
+                position.y += delta.y;
+            }
+        }
+    }
+
+    pub fn bounds(&self) -> Rect {
+        match &self.kind {
+            ElementKind::Rect { rect } | ElementKind::Ellipse { rect } => rect.normalized(),
+            ElementKind::Freehand { points } => {
+                let Some(first) = points.first() else {
+                    return Rect::default();
+                };
+                let mut min_x = first.x;
+                let mut min_y = first.y;
+                let mut max_x = first.x;
+                let mut max_y = first.y;
+                for p in points.iter().skip(1) {
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+                Rect {
+                    x: min_x,
+                    y: min_y,
+                    w: max_x - min_x,
+                    h: max_y - min_y,
+                }
+            }
+            ElementKind::Arrow { start, end, .. } => Rect::from_points(*start, *end),
+            ElementKind::Text {
+                position,
+                content,
+                font_size,
+            } => estimate_text_bounds(*position, content, *font_size),
+        }
+    }
+}
+
+/// Approximate world-space bounding box for a multi-line text label.
+/// Used for hit-testing, selection frames, and SVG export viewBox calculations.
+pub fn estimate_text_bounds(position: Vec2, content: &str, font_size: f32) -> Rect {
+    let lines: Vec<&str> = content.split('\n').collect();
+    let line_count = lines.len().max(1) as f32;
+    let max_chars = lines
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    let approx_char_w = font_size * 0.56;
+    let line_h = font_size * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE);
+    Rect {
+        x: position.x,
+        y: position.y,
+        w: max_chars * approx_char_w + 4.0,
+        h: line_count * line_h,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Scene {
+    pub version: u32,
+    #[serde(default)]
+    pub viewport: Viewport,
+    pub elements: Vec<Element>,
+    #[serde(default = "default_next_id")]
+    pub next_id: u64,
+}
+
+fn default_next_id() -> u64 {
+    1
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            version: SCENE_VERSION,
+            viewport: Viewport::default(),
+            elements: Vec::new(),
+            next_id: 1,
+        }
+    }
+}
+
+impl Scene {
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    /// Ensures `next_id` is strictly greater than any existing element id after loading.
+    pub fn repair_next_id(&mut self) {
+        let max_id = self.elements.iter().map(|e| e.id).max().unwrap_or(0);
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
+    }
+
+    pub fn push_element(&mut self, kind: ElementKind, style: Style) -> u64 {
+        let id = self.alloc_id();
+        self.elements.push(Element { id, kind, style });
+        id
+    }
+
+    pub fn find(&self, id: u64) -> Option<&Element> {
+        self.elements.iter().find(|e| e.id == id)
+    }
+
+    pub fn find_mut(&mut self, id: u64) -> Option<&mut Element> {
+        self.elements.iter_mut().find(|e| e.id == id)
+    }
+
+    pub fn remove(&mut self, id: u64) -> Option<Element> {
+        let idx = self.elements.iter().position(|e| e.id == id)?;
+        Some(self.elements.remove(idx))
+    }
+
+    pub fn content_bounds(&self) -> Option<Rect> {
+        let mut iter = self.elements.iter().map(|e| {
+            let stroke_pad = e.style.stroke_width * 0.5;
+            let arrow_pad = match e.kind {
+                ElementKind::Arrow { arrowhead: true, .. } => 14.0,
+                _ => 0.0,
+            };
+            e.bounds().expand(stroke_pad + arrow_pad)
+        });
+        let first = iter.next()?;
+        Some(iter.fold(first, |acc, r| acc.union(r)))
+    }
+}
+
+/// Snapshot-based undo/redo history for elements (viewport stays free to pan/zoom).
+#[derive(Debug, Default)]
+pub struct History {
+    undo_stack: Vec<Vec<Element>>,
+    redo_stack: Vec<Vec<Element>>,
+}
+
+impl History {
+    pub fn record(&mut self, snapshot: Vec<Element>) {
+        if self.undo_stack.last() == Some(&snapshot) {
+            return;
+        }
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > MAX_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self, current: Vec<Element>) -> Option<Vec<Element>> {
+        let prev = self.undo_stack.pop()?;
+        self.redo_stack.push(current);
+        Some(prev)
+    }
+
+    pub fn redo(&mut self, current: Vec<Element>) -> Option<Vec<Element>> {
+        let next = self.redo_stack.pop()?;
+        self.undo_stack.push(current);
+        Some(next)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_undo_redo_and_truncate() {
+        let mut h = History::default();
+        let make = |n: u64| {
+            (1..=n)
+                .map(|id| Element {
+                    id,
+                    kind: ElementKind::Rect {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            w: 10.0,
+                            h: 10.0,
+                        },
+                    },
+                    style: Style::default(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let s0 = make(0);
+        let s1 = make(1);
+        let s2 = make(2);
+        let s3 = make(3);
+
+        h.record(s0.clone());
+        let after_undo = h.undo(s1.clone()).unwrap();
+        assert_eq!(after_undo, s0);
+        assert!(h.can_redo());
+
+        let after_redo = h.redo(after_undo.clone()).unwrap();
+        assert_eq!(after_redo, s1);
+
+        // Recording a new branch clears redo stack.
+        h.undo(s2.clone()).unwrap();
+        h.record(s3);
+        assert!(!h.can_redo());
+        assert!(h.can_undo());
+    }
+
+    #[test]
+    fn translate_and_bounds() {
+        let mut el = Element {
+            id: 1,
+            kind: ElementKind::Arrow {
+                start: Vec2::new(10.0, 20.0),
+                end: Vec2::new(50.0, 60.0),
+                arrowhead: true,
+            },
+            style: Style::default(),
+        };
+        el.translate(Vec2::new(5.0, -10.0));
+        let b = el.bounds();
+        assert_eq!(b.x, 15.0);
+        assert_eq!(b.y, 10.0);
+        assert_eq!(b.w, 40.0);
+        assert_eq!(b.h, 40.0);
+    }
+
+    #[test]
+    fn parse_hex_roundtrip() {
+        assert_eq!(format_hex(parse_hex_rgb("#f87171")), "#f87171");
+        assert_eq!(parse_hex_rgb("invalid"), 0xE6E9F0);
+    }
+}
