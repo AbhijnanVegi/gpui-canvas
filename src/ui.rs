@@ -1,7 +1,32 @@
+use std::cell::RefCell;
+
 use gpui::{
-    Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+    Bounds, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    Point, StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder as _, px,
 };
+
+thread_local! {
+    static CHROME_BOUNDS: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn reset_chrome_bounds() {
+    CHROME_BOUNDS.with(|b| b.borrow_mut().clear());
+}
+
+pub fn point_in_chrome(p: Point<Pixels>) -> bool {
+    CHROME_BOUNDS.with(|b| b.borrow().iter().any(|r| r.contains(&p)))
+}
+
+fn chrome_tracker() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |bounds, _, _, _| {
+            CHROME_BOUNDS.with(|b| b.borrow_mut().push(bounds));
+        },
+    )
+    .absolute()
+    .inset_0()
+}
 
 use crate::app::{CanvasApp, Toast, file_name};
 use crate::icons::{Icon, icon};
@@ -1632,6 +1657,7 @@ fn floating_card(theme: &CanvasTheme) -> gpui::Div {
         .border_1()
         .border_color(theme.panel_border)
         .shadow_md()
+        .child(chrome_tracker())
 }
 
 fn v_sep(theme: &CanvasTheme) -> gpui::Div {

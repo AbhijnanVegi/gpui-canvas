@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardItem, Context, CursorStyle, DispatchPhase, FocusHandle, Focusable, HitboxBehavior,
+    ClipboardItem, Context, CursorStyle, DispatchPhase, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement, PinchEvent, Render, ScrollEvent, Styled,
     TouchDragEvent, TouchPhase, Window, canvas, div, prelude::FluentBuilder as _, px,
@@ -2852,13 +2852,20 @@ impl Render for CanvasApp {
                         let weak = cx.weak_entity();
                         canvas(
                             |_, _, _| {},
-                            move |bounds, _, window, _cx| {
-                                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                            move |_bounds, _, window, _cx| {
+                                ui::reset_chrome_bounds();
                                 let weak = weak.clone();
                                 window.on_mouse_event(
                                     move |event: &TouchDragEvent, phase, window, cx| {
-                                        if phase != DispatchPhase::Bubble
-                                            || !hitbox.is_hovered(window)
+                                        if phase != DispatchPhase::Bubble {
+                                            return;
+                                        }
+                                        // Never steal touches that started on floating UI chrome
+                                        // (toolbar, menu, inspector, presentation HUD buttons).
+                                        // Note: GPUI's `mouse_hit_test` is stale during
+                                        // `TouchPhase::Started`, so test recorded chrome bounds.
+                                        if event.phase == TouchPhase::Started
+                                            && ui::point_in_chrome(event.start_position)
                                         {
                                             return;
                                         }
