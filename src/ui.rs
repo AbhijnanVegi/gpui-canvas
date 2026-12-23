@@ -251,6 +251,38 @@ pub fn render_menu_popover(
             cx,
             |t, cx| t.save_to_disk(cx),
         ))
+        .when(cfg!(target_family = "wasm"), |d| {
+            d.child(menu_action_row(
+                "menu-open-file",
+                Icon::ExportSvg,
+                "Import .gcanvas",
+                "Ctrl+O",
+                theme,
+                false,
+                cx,
+                |t, cx| {
+                    #[cfg(target_family = "wasm")]
+                    t.open_file_picker(cx);
+                    #[cfg(not(target_family = "wasm"))]
+                    let _ = (t, cx);
+                },
+            ))
+            .child(menu_action_row(
+                "menu-download-file",
+                Icon::Save,
+                "Download .gcanvas",
+                "",
+                theme,
+                false,
+                cx,
+                |t, cx| {
+                    #[cfg(target_family = "wasm")]
+                    t.download_diagram(cx);
+                    #[cfg(not(target_family = "wasm"))]
+                    let _ = (t, cx);
+                },
+            ))
+        })
         .child(menu_action_row(
             "menu-present",
             Icon::Play,
@@ -285,20 +317,22 @@ pub fn render_menu_popover(
             cx,
             |t, cx| t.toggle_grid(cx),
         ))
-        .child(menu_action_row(
-            "menu-reload",
-            Icon::Redo,
-            if app.auto_reload {
-                "Live reload: On"
-            } else {
-                "Live reload: Off"
-            },
-            "",
-            theme,
-            false,
-            cx,
-            |t, cx| t.toggle_auto_reload(cx),
-        ))
+        .when(cfg!(not(target_family = "wasm")), |d| {
+            d.child(menu_action_row(
+                "menu-reload",
+                Icon::Redo,
+                if app.auto_reload {
+                    "Live reload: On"
+                } else {
+                    "Live reload: Off"
+                },
+                "",
+                theme,
+                false,
+                cx,
+                |t, cx| t.toggle_auto_reload(cx),
+            ))
+        })
         .child(menu_action_row(
             "menu-svg",
             Icon::ExportSvg,
@@ -308,6 +342,16 @@ pub fn render_menu_popover(
             false,
             cx,
             |t, cx| t.export_svg(cx),
+        ))
+        .child(menu_action_row(
+            "menu-pdf",
+            Icon::ExportPdf,
+            "Export PDF",
+            "Ctrl+Shift+E",
+            theme,
+            false,
+            cx,
+            |t, cx| t.export_pdf(cx),
         ))
         .child(menu_action_row(
             "menu-clear",
@@ -636,6 +680,14 @@ pub fn render_presentation_hud(
                     |t, cx| t.present_next(cx),
                 ))
                 .child(v_sep(theme))
+                .child(icon_btn(
+                    "pres-export-pdf",
+                    Icon::ExportPdf,
+                    true,
+                    theme,
+                    cx,
+                    |t, cx| t.export_pdf(cx),
+                ))
                 .child(icon_btn(
                     "pres-exit",
                     Icon::Close,
@@ -1316,6 +1368,7 @@ pub fn render_help_modal(
         ("Ctrl+'", "Toggle dot grid"),
         ("Shift+1 / Shift+2", "Zoom fit / selection"),
         ("Ctrl+Shift+P", "Present slides"),
+        ("Ctrl+Shift+E", "Export slides as PDF"),
     ];
 
     div()

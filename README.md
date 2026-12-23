@@ -2,6 +2,8 @@
 
 A local-first infinite canvas whiteboard, diagramming, and presentation tool built with Rust and [GPUI](https://gpui.rs) (`gpui` 0.3 / `gpui_platform` 0.3), inspired by **Excalidraw** and **tldraw**.
 
+**Try it in the browser:** https://abhijnanvegi.github.io/gpui-canvas/ · **Linux builds:** [Releases](https://github.com/AbhijnanVegi/gpui-canvas/releases)
+
 ## Features
 
 - **Infinite canvas:** Pan with the **Hand** tool (`H`), `Space`+drag, middle-drag, or scroll/trackpad; zoom centered on cursor with `Ctrl+scroll` or `+` / `-` / `0`. Adaptive dot grid (`Ctrl+'` to toggle, persisted). `Shift+1` zoom to fit, `Shift+2` zoom to selection.
@@ -26,7 +28,8 @@ A local-first infinite canvas whiteboard, diagramming, and presentation tool bui
 - **Clipboard, persistence & export:**
   - `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+D` (OS clipboard JSON envelope + plain text paste + in-memory fallback).
   - `Ctrl+Shift+C` **Copy as SVG** directly to the OS clipboard.
-  - Hamburger menu lists previous diagrams from `$XDG_DATA_HOME/gpui-canvas/` (New, Open, Delete, Save, Export SVG, Copy as SVG, Present, Grid toggle, Clear).
+  - `Ctrl+Shift+E` **Export PDF** (multi-page vector PDF of all slide frames using bundled Excalifont, rough strokes, and hachure fills; also available in the menu and Presentation HUD).
+  - Hamburger menu lists previous diagrams (`.gcanvas` and legacy `.json`) from `$XDG_DATA_HOME/gpui-canvas/` (New, Open, Delete, Save, Export SVG, Export PDF, Copy as SVG, Present, Grid toggle, Clear).
   - Persistent dark/light theme and grid preference in `settings.json`.
 - **Presentation Mode (`Ctrl+Shift+P` or Play button):**
   - Full-bleed view hiding editing chrome, dot grid, and frame outlines.
@@ -38,8 +41,22 @@ A local-first infinite canvas whiteboard, diagramming, and presentation tool bui
 ```bash
 cargo run
 # or open/create a specific diagram file:
-cargo run -- path/to/diagram.json
+cargo run -- path/to/diagram.gcanvas
+# or export a presentation directly to PDF:
+cargo run -- --export-pdf path/to/deck.gcanvas path/to/deck.pdf [--dark|--light]
 ```
+
+## Web App (WebAssembly)
+
+Requires the `wasm32-unknown-unknown` target and `wasm-bindgen` CLI matching `Cargo.lock`:
+
+```bash
+rustup target add wasm32-unknown-unknown
+./scripts/build-web.sh
+python3 -m http.server 8080 -d web
+```
+
+The web build uses `gpui_platform_web` (WebGPU with WebGL2 fallback), persists diagrams and settings in `localStorage`, supports importing/downloading `.gcanvas` and `.svg` files, and prints vector slides to PDF via the browser print dialog.
 
 ## Tests
 

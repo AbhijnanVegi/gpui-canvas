@@ -1,4 +1,6 @@
 /target
+/web/pkg
+/web/Excalifont-Regular.ttf
 *.swp
 *.swo
 .DS_Store

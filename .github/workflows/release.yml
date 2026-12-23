@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing or new tag to publish"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-release
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Linux release archive
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          PKG="gpui-canvas-${TAG}-x86_64-unknown-linux-gnu"
+          mkdir -p "$PKG"
+          install -m 755 target/release/gpui-canvas "$PKG/gpui-canvas"
+          cp README.md assets/fonts/OFL.txt assets/fonts/DEJAVU-LICENSE.txt "$PKG/"
+          tar -czf "${PKG}.tar.gz" "$PKG"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+
+      - name: Upload release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            gpui-canvas-*-x86_64-unknown-linux-gnu.tar.gz
+            gpui-canvas-*-x86_64-unknown-linux-gnu.tar.gz.sha256
+          generate_release_notes: true

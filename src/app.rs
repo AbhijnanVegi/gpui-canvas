@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+
+use crate::time::{Duration, Instant};
 
 use gpui::{
     ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -14,10 +15,10 @@ use crate::hit_test::{
     hit_test_scene,
 };
 use crate::io::{
-    AppSettings, FileStamp, SavedDiagram, default_svg_path, diagrams_dir, export_elements_svg,
-    export_svg_to_file, file_stamp, list_saved_diagrams, load_scene, load_settings,
-    new_diagram_path, parse_clipboard_elements, save_scene, save_settings,
-    serialize_clipboard_elements,
+    AppSettings, FileStamp, SavedDiagram, default_pdf_path, default_svg_path, delete_scene,
+    diagrams_dir, export_elements_svg, export_pdf_to_file, export_svg_to_file, file_stamp,
+    list_saved_diagrams, load_scene, load_settings, new_diagram_path, parse_clipboard_elements,
+    save_scene, save_settings, scene_exists, serialize_clipboard_elements,
 };
 use crate::render::{
     ActiveTextRender, CanvasTheme, RenderSnapshot, canvas_layer, selection_pad_world,
@@ -169,7 +170,7 @@ impl CanvasApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        let (scene, toast) = if file_path.exists() {
+        let (scene, toast) = if scene_exists(&file_path) {
             match load_scene(&file_path) {
                 Ok(s) => (
                     s,
@@ -195,7 +196,8 @@ impl CanvasApp {
         let settings = load_settings();
         let last_disk_stamp = file_stamp(&file_path);
 
-        // Lightweight background watcher for AI/external file edits (handles atomic renames).
+        // Lightweight background watcher for AI/external file edits (native only).
+        #[cfg(not(target_family = "wasm"))]
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -482,13 +484,69 @@ impl CanvasApp {
         if path == self.file_path {
             return;
         }
-        match std::fs::remove_file(&path) {
+        match delete_scene(&path) {
             Ok(()) => {
                 self.refresh_recent_diagrams();
                 self.show_toast(format!("Deleted {}", file_name(&path)), false);
             }
             Err(err) => {
                 self.show_toast(format!("Delete failed: {err}"), true);
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn download_diagram(&mut self, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit();
+        }
+        match crate::io::download_scene_file(&self.scene, &self.file_path) {
+            Ok(()) => {
+                self.show_toast(format!("Downloaded {}", file_name(&self.file_path)), false);
+            }
+            Err(err) => {
+                self.show_toast(format!("Download failed: {err}"), true);
+            }
+        }
+        self.menu_open = false;
+        cx.notify();
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn open_file_picker(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        let weak = cx.weak_entity();
+        let mut async_cx = cx.to_async();
+        crate::io::pick_scene_file(move |name, raw| {
+            let _ = weak.update(&mut async_cx, |app, cx| {
+                app.import_scene_json(&name, &raw, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn import_scene_json(&mut self, name: &str, raw: &str, cx: &mut Context<Self>) {
+        let path = diagrams_dir().join(name);
+        match crate::io::parse_scene_json(raw, &path) {
+            Ok(scene) => {
+                self.autosave_if_dirty();
+                self.file_path = path;
+                self.scene = scene;
+                self.history.clear();
+                self.selected_ids.clear();
+                self.hovered_id = None;
+                self.hovered_handle = None;
+                self.drag = None;
+                self.text_edit = None;
+                self.dirty = false;
+                let _ = save_scene(&self.scene, &self.file_path);
+                self.refresh_recent_diagrams();
+                self.show_toast(format!("Imported {}", file_name(&self.file_path)), false);
+            }
+            Err(err) => {
+                self.show_toast(format!("Import failed: {err}"), true);
             }
         }
         cx.notify();
@@ -692,6 +750,7 @@ impl CanvasApp {
         self.persist_settings();
         if self.auto_reload {
             self.warned_disk_stamp = None;
+            #[cfg(not(target_family = "wasm"))]
             self.poll_disk_changes(cx);
         }
         self.show_toast(
@@ -705,6 +764,7 @@ impl CanvasApp {
         cx.notify();
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn poll_disk_changes(&mut self, cx: &mut Context<Self>) {
         // Refresh the library list automatically if the hamburger menu is open.
         if self.menu_open {
@@ -1353,30 +1413,38 @@ impl CanvasApp {
     }
 
     pub fn load_from_disk(&mut self, cx: &mut Context<Self>) {
-        self.text_edit = None;
-        self.drag = None;
-        if !self.file_path.exists() {
-            self.show_toast(format!("No saved file at {}", self.file_path.display()), true);
-            cx.notify();
+        #[cfg(target_family = "wasm")]
+        {
+            self.open_file_picker(cx);
             return;
         }
-        match load_scene(&self.file_path) {
-            Ok(scene) => {
-                self.scene = scene;
-                self.history.clear();
-                self.selected_ids.clear();
-                self.hovered_id = None;
-                self.hovered_handle = None;
-                self.dirty = false;
-                self.last_disk_stamp = file_stamp(&self.file_path);
-                self.warned_disk_stamp = None;
-                self.show_toast(format!("Loaded {}", self.file_path.display()), false);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.text_edit = None;
+            self.drag = None;
+            if !self.file_path.exists() {
+                self.show_toast(format!("No saved file at {}", self.file_path.display()), true);
+                cx.notify();
+                return;
             }
-            Err(err) => {
-                self.show_toast(format!("Load failed: {err}"), true);
+            match load_scene(&self.file_path) {
+                Ok(scene) => {
+                    self.scene = scene;
+                    self.history.clear();
+                    self.selected_ids.clear();
+                    self.hovered_id = None;
+                    self.hovered_handle = None;
+                    self.dirty = false;
+                    self.last_disk_stamp = file_stamp(&self.file_path);
+                    self.warned_disk_stamp = None;
+                    self.show_toast(format!("Loaded {}", self.file_path.display()), false);
+                }
+                Err(err) => {
+                    self.show_toast(format!("Load failed: {err}"), true);
+                }
             }
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub fn export_svg(&mut self, cx: &mut Context<Self>) {
@@ -1393,6 +1461,79 @@ impl CanvasApp {
             }
         }
         cx.notify();
+    }
+
+    pub fn export_pdf(&mut self, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit();
+        }
+        let pdf_path = default_pdf_path(&self.file_path);
+        let scene = self.scene.clone();
+        let theme = self.theme();
+        let dark = theme.dark;
+        let bg_hex = theme.bg_hex;
+        let has_slides = scene
+            .elements
+            .iter()
+            .any(|e| matches!(e.kind, ElementKind::Frame { .. }));
+
+        #[cfg(target_family = "wasm")]
+        {
+            match export_pdf_to_file(&scene, &pdf_path, dark, bg_hex) {
+                Ok(pages) => {
+                    let msg = if has_slides {
+                        let label = if pages == 1 { "slide" } else { "slides" };
+                        format!("Opened print preview for {pages} {label} — choose Save as PDF")
+                    } else {
+                        "Opened print preview — choose Save as PDF".to_string()
+                    };
+                    self.show_toast(msg, false);
+                }
+                Err(err) => {
+                    self.show_toast(format!("PDF export failed: {err}"), true);
+                }
+            }
+            cx.notify();
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.show_toast(
+                if has_slides {
+                    "Exporting slides to PDF..."
+                } else {
+                    "Exporting PDF..."
+                },
+                false,
+            );
+            cx.notify();
+
+            let out_path = pdf_path.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { export_pdf_to_file(&scene, &out_path, dark, bg_hex) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    match result {
+                        Ok(pages) => {
+                            let msg = if has_slides {
+                                let label = if pages == 1 { "slide" } else { "slides" };
+                                format!("Exported {pages} {label} to {}", pdf_path.display())
+                            } else {
+                                format!("Exported {}", pdf_path.display())
+                            };
+                            app.show_toast(msg, false);
+                        }
+                        Err(err) => {
+                            app.show_toast(format!("PDF export failed: {err}"), true);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn selected_is_arrow(&self) -> bool {
@@ -1835,6 +1976,9 @@ impl CanvasApp {
     }
 
     fn on_pointer_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.is_presenting() {
+            return;
+        }
         let screen = Vec2::new(f32::from(ev.position.x), f32::from(ev.position.y));
         self.last_mouse_screen = screen;
         let world = self.scene.viewport.screen_to_world(screen);
@@ -2200,6 +2344,11 @@ impl CanvasApp {
 
         // Presentation mode owns keyboard navigation.
         if self.is_presenting() {
+            if ctrl && shift && key == "e" {
+                cx.stop_propagation();
+                self.export_pdf(cx);
+                return;
+            }
             match key {
                 "escape" => self.exit_presentation(cx),
                 "right" | "down" | "space" | "enter" | "pagedown" => self.present_next(cx),
@@ -2295,6 +2444,7 @@ impl CanvasApp {
 
         // Ctrl/Cmd shortcuts
         if ctrl {
+            let mut handled = true;
             match key {
                 "c" if shift => self.copy_as_svg(cx),
                 "c" => self.copy_selected(cx),
@@ -2311,12 +2461,16 @@ impl CanvasApp {
                 "y" => self.redo(cx),
                 "s" => self.save_to_disk(cx),
                 "o" => self.load_from_disk(cx),
+                "e" if shift => self.export_pdf(cx),
                 "e" => self.export_svg(cx),
                 "p" if shift => self.start_presentation(cx),
                 "=" | "+" => self.zoom_by(1.2, None, cx),
                 "-" | "_" => self.zoom_by(1.0 / 1.2, None, cx),
                 "0" => self.reset_view(cx),
-                _ => {}
+                _ => handled = false,
+            }
+            if handled {
+                cx.stop_propagation();
             }
             return;
         }
@@ -2437,7 +2591,7 @@ impl CanvasApp {
 pub fn file_name(path: &std::path::Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("scene.json")
+        .unwrap_or("scene.gcanvas")
         .to_string()
 }
 
@@ -2467,9 +2621,25 @@ impl Render for CanvasApp {
 
         let presenting = self.is_presenting();
         let theme = self.theme();
+        let vp = self.scene.viewport;
+        let pad_world = 80.0 / vp.zoom.max(0.15);
+        let world_tl = vp.screen_to_world(Vec2::ZERO);
+        let world_br = vp.screen_to_world(self.last_viewport_size);
+        let visible_world = Rect::from_points(world_tl, world_br).expand(pad_world);
+        let visible_elements: Vec<Element> = self
+            .scene
+            .elements
+            .iter()
+            .filter(|el| {
+                el.bounds().intersects(visible_world)
+                    || self.selected_ids.contains(&el.id)
+                    || self.hovered_id == Some(el.id)
+            })
+            .cloned()
+            .collect();
         let snapshot = RenderSnapshot {
-            viewport: self.scene.viewport,
-            elements: self.scene.elements.clone(),
+            viewport: vp,
+            elements: visible_elements,
             selected_ids: self.selected_ids.clone(),
             hovered_id: self.hovered_id,
             erasing_ids,

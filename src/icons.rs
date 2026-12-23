@@ -18,6 +18,7 @@ pub enum Icon {
     Trash,
     Save,
     ExportSvg,
+    ExportPdf,
     Sun,
     Moon,
     Menu,
@@ -406,6 +407,29 @@ pub fn icon(kind: Icon, px_size: f32, color: Hsla) -> impl IntoElement {
                         b.line_to(pt(0.18, 0.84));
                         b.line_to(pt(0.82, 0.84));
                         b.line_to(pt(0.82, 0.70));
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, color);
+                        }
+                    }
+                    Icon::ExportPdf => {
+                        let mut b = stroke(sw);
+                        // Folded-corner page outline
+                        b.move_to(pt(0.24, 0.14));
+                        b.line_to(pt(0.60, 0.14));
+                        b.line_to(pt(0.78, 0.32));
+                        b.line_to(pt(0.78, 0.86));
+                        b.line_to(pt(0.24, 0.86));
+                        b.close();
+                        // Corner fold crease
+                        b.move_to(pt(0.60, 0.14));
+                        b.line_to(pt(0.60, 0.32));
+                        b.line_to(pt(0.78, 0.32));
+                        // Downward export arrow inside page
+                        b.move_to(pt(0.51, 0.42));
+                        b.line_to(pt(0.51, 0.72));
+                        b.move_to(pt(0.39, 0.60));
+                        b.line_to(pt(0.51, 0.72));
+                        b.line_to(pt(0.63, 0.60));
                         if let Ok(p) = b.build() {
                             window.paint_path(p, color);
                         }

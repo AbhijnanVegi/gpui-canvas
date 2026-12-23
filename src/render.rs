@@ -1,7 +1,29 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use gpui::{
-    App, Bounds, Hsla, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, StrokeOptions, TextAlign,
-    TextRun, Window, canvas, fill, font, point, px, quad, rgb, size,
+    App, Bounds, Hsla, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, ShapedLine,
+    StrokeOptions, Styled, TextAlign, TextRun, Window, canvas, fill, font, point, px, quad, rgb,
+    size,
 };
+
+#[derive(Hash, PartialEq, Eq)]
+struct ShapedLineKey {
+    text: String,
+    family: u8,
+    font_size_q: i32,
+    h: u32,
+    s: u32,
+    l: u32,
+    a: u32,
+}
+
+const MAX_SHAPED_LINE_CACHE: usize = 2048;
+
+thread_local! {
+    static SHAPED_LINE_CACHE: RefCell<HashMap<ShapedLineKey, ShapedLine>> =
+        RefCell::new(HashMap::new());
+}
 
 use crate::geometry::{Rect, Vec2, Viewport};
 use crate::hit_test::{SnapGuide, handle_positions};
@@ -85,14 +107,18 @@ impl CanvasTheme {
     }
 }
 
-pub fn swatch_hsla(rgb_val: u32, theme: &CanvasTheme) -> Hsla {
-    if theme.dark && (rgb_val == 0x1e1e1e || rgb_val == 0x1e293b) {
-        rgb(0xf1f1f4).into()
-    } else if !theme.dark && (rgb_val == 0xe6e9f0 || rgb_val == 0xf1f1f4) {
-        rgb(0x1e1e1e).into()
+pub(crate) fn resolve_stroke_rgb(rgb_val: u32, dark: bool) -> u32 {
+    if dark && (rgb_val == 0x1e1e1e || rgb_val == 0x1e293b) {
+        0xf1f1f4
+    } else if !dark && (rgb_val == 0xe6e9f0 || rgb_val == 0xf1f1f4) {
+        0x1e1e1e
     } else {
-        rgb(rgb_val).into()
+        rgb_val
     }
+}
+
+pub fn swatch_hsla(rgb_val: u32, theme: &CanvasTheme) -> Hsla {
+    rgb(resolve_stroke_rgb(rgb_val, theme.dark)).into()
 }
 
 pub fn stroke_hsla(hex: &str, theme: &CanvasTheme) -> Hsla {
@@ -139,24 +165,33 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
             }
 
             let editing_id = snapshot.active_text.as_ref().and_then(|t| t.editing_id);
+            let pad_world = 64.0 / vp.zoom.max(0.15);
+            let world_tl = vp.screen_to_world(Vec2::new(f32::from(bounds.left()), f32::from(bounds.top())));
+            let world_br = vp.screen_to_world(Vec2::new(f32::from(bounds.right()), f32::from(bounds.bottom())));
+            let visible_world = Rect::from_points(world_tl, world_br).expand(pad_world);
 
             // Paint slide frames behind diagram content (hidden while presenting).
             if !snapshot.presenting {
                 for el in &snapshot.elements {
-                    if matches!(el.kind, ElementKind::Frame { .. }) {
+                    if matches!(el.kind, ElementKind::Frame { .. })
+                        && el.bounds().intersects(visible_world)
+                    {
                         let fading = snapshot.erasing_ids.contains(&el.id);
-                        paint_element(el, vp, &theme, fading, window, cx);
+                        paint_element(el, vp, bounds, &theme, fading, window, cx);
                     }
                 }
             }
 
-            // Committed non-frame elements
+            // Committed non-frame elements (culled to the visible viewport)
             for el in &snapshot.elements {
                 if editing_id == Some(el.id) || matches!(el.kind, ElementKind::Frame { .. }) {
                     continue;
                 }
+                if !el.bounds().intersects(visible_world) {
+                    continue;
+                }
                 let fading = snapshot.erasing_ids.contains(&el.id);
-                paint_element(el, vp, &theme, fading, window, cx);
+                paint_element(el, vp, bounds, &theme, fading, window, cx);
             }
 
             if snapshot.presenting {
@@ -174,7 +209,7 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
 
             // Draft shape/stroke preview
             if let Some(draft) = &snapshot.draft {
-                paint_element(draft, vp, &theme, false, window, cx);
+                paint_element(draft, vp, bounds, &theme, false, window, cx);
             }
 
             // Smart snapping guides during drag
@@ -223,6 +258,7 @@ pub fn canvas_layer(snapshot: RenderSnapshot) -> impl gpui::IntoElement {
             }
         },
     )
+    .size_full()
 }
 
 fn paint_dot_grid(bounds: Bounds<Pixels>, vp: Viewport, theme: &CanvasTheme, window: &mut Window) {
@@ -238,14 +274,14 @@ fn paint_dot_grid(bounds: Bounds<Pixels>, vp: Viewport, theme: &CanvasTheme, win
         return;
     }
     let mut step_world = 32.0_f32;
-    while step_world * vp.zoom < 28.0 {
+    while step_world * vp.zoom < 32.0 {
         step_world *= 2.0;
     }
     while step_world * vp.zoom > 96.0 {
         step_world *= 0.5;
     }
     // Never disappear on large/ultrawide monitors: coarsen step until dot count stays bounded.
-    let max_dots = 2800.0_f32;
+    let max_dots = 800.0_f32;
     while ((view_w / (step_world * vp.zoom)) + 2.0) * ((view_h / (step_world * vp.zoom)) + 2.0)
         > max_dots
     {
@@ -262,22 +298,17 @@ fn paint_dot_grid(bounds: Bounds<Pixels>, vp: Viewport, theme: &CanvasTheme, win
 
     let dot_size = (2.2 * vp.zoom.sqrt()).clamp(2.0, 3.0);
     let half = dot_size * 0.5;
-    let corner = px(half);
 
     for gx in start_x..=end_x {
         let sx = (gx as f32 * step_world * vp.zoom + vp.offset.x).round();
         for gy in start_y..=end_y {
             let sy = (gy as f32 * step_world * vp.zoom + vp.offset.y).round();
-            window.paint_quad(quad(
+            window.paint_quad(fill(
                 Bounds::new(
                     point(px(sx - half), px(sy - half)),
                     size(px(dot_size), px(dot_size)),
                 ),
-                corner,
                 theme.grid_dot,
-                px(0.0),
-                gpui::transparent_black(),
-                Default::default(),
             ));
         }
     }
@@ -307,7 +338,7 @@ fn paint_dot_grid(bounds: Bounds<Pixels>, vp: Viewport, theme: &CanvasTheme, win
 }
 
 /// Simple deterministic hash-noise in [-1.0, 1.0] so rough strokes never flicker.
-fn jitter(seed: u64, step: u64) -> f32 {
+pub(crate) fn jitter(seed: u64, step: u64) -> f32 {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ step.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -553,6 +584,7 @@ fn paint_snap_guides(
 fn paint_element(
     el: &Element,
     vp: Viewport,
+    view_bounds: Bounds<Pixels>,
     theme: &CanvasTheme,
     fading_erase: bool,
     window: &mut Window,
@@ -598,7 +630,7 @@ fn paint_element(
                     gpui::transparent_black(),
                     Default::default(),
                 ));
-                if el.style.fill_style != FillStyle::Solid {
+                if el.style.fill_style != FillStyle::Solid && vp.zoom >= 0.4 {
                     paint_rect_hachure(
                         r,
                         world_rad,
@@ -613,7 +645,11 @@ fn paint_element(
             }
 
             if (rough || stroke_style != StrokeStyle::Solid) && r.w > 2.0 && r.h > 2.0 {
-                let passes: u64 = if rough && stroke_style == StrokeStyle::Solid { 2 } else { 1 };
+                let passes: u64 = if rough && stroke_style == StrokeStyle::Solid && vp.zoom >= 0.5 {
+                    2
+                } else {
+                    1
+                };
                 let amp = if rough { 2.1 } else { 0.0 };
                 for pass in 0..passes {
                     let mut builder = stroke_builder_styled(
@@ -676,7 +712,11 @@ fn paint_element(
                     window.paint_path(p, fill_color);
                 }
             }
-            let passes: u64 = if rough && stroke_style == StrokeStyle::Solid { 2 } else { 1 };
+            let passes: u64 = if rough && stroke_style == StrokeStyle::Solid && vp.zoom >= 0.5 {
+                2
+            } else {
+                1
+            };
             for pass in 0..passes {
                 let mut builder = stroke_builder_styled(
                     if pass == 0 { sw } else { (sw * 0.65).max(0.8) },
@@ -727,7 +767,11 @@ fn paint_element(
                 }
             }
             if rough {
-                let passes: u64 = if stroke_style == StrokeStyle::Solid { 2 } else { 1 };
+                let passes: u64 = if stroke_style == StrokeStyle::Solid && vp.zoom >= 0.5 {
+                    2
+                } else {
+                    1
+                };
                 for pass in 0..passes {
                     let mut builder = stroke_builder_styled(
                         if pass == 0 { sw } else { (sw * 0.65).max(0.8) },
@@ -863,6 +907,7 @@ fn paint_element(
                 el.style.font_family,
                 color,
                 vp,
+                view_bounds,
                 window,
                 cx,
             );
@@ -1008,31 +1053,65 @@ fn paint_multiline_text(
     family: FontFamily,
     color: Hsla,
     vp: Viewport,
+    view_bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let font_size = px((font_size_world * vp.zoom).clamp(6.0, 220.0));
+    let screen_fs = font_size_world * vp.zoom;
+    if screen_fs < 4.5 {
+        return;
+    }
+    let font_size = px(screen_fs.clamp(6.0, 220.0));
     let line_height =
         px((font_size_world * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE) * vp.zoom).clamp(8.0, 280.0));
     let text_font = font(family.gpui_name());
     let origin = vp.world_to_screen(position);
+    let view_top = view_bounds.top();
+    let view_bottom = view_bounds.bottom();
 
     for (i, line_str) in content.split('\n').enumerate() {
         if line_str.is_empty() {
             continue;
         }
-        let run = TextRun {
-            len: line_str.len(),
-            font: text_font.clone(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped = window
-            .text_system()
-            .shape_line(line_str.to_string().into(), font_size, &[run], None);
         let y = px(origin.y) + line_height * i as f32;
+        if y + line_height < view_top || y > view_bottom {
+            continue;
+        }
+        let key = ShapedLineKey {
+            text: line_str.to_string(),
+            family: match family {
+                FontFamily::Hand => 0,
+                FontFamily::Sans => 1,
+                FontFamily::Mono => 2,
+            },
+            font_size_q: (f32::from(font_size) * 10.0).round() as i32,
+            h: color.h.to_bits(),
+            s: color.s.to_bits(),
+            l: color.l.to_bits(),
+            a: color.a.to_bits(),
+        };
+        let shaped = SHAPED_LINE_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if let Some(existing) = map.get(&key) {
+                return existing.clone();
+            }
+            let run = TextRun {
+                len: line_str.len(),
+                font: text_font.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window
+                .text_system()
+                .shape_line(line_str.to_string().into(), font_size, &[run], None);
+            if map.len() >= MAX_SHAPED_LINE_CACHE {
+                map.clear();
+            }
+            map.insert(key, line.clone());
+            line
+        });
         let _ = shaped.paint(
             point(px(origin.x), y),
             line_height,

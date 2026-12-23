@@ -168,7 +168,7 @@ def validate_scene(path: Path) -> tuple[list[str], list[str], dict]:
 
 def main() -> int:
     if len(sys.argv) != 2:
-        print("usage: validate_scene.py <path/to/diagram.json>", file=sys.stderr)
+        print("usage: validate_scene.py <path/to/diagram.gcanvas>", file=sys.stderr)
         return 2
     path = Path(sys.argv[1])
     if not path.is_file():

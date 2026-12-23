@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+    <title>gpui-canvas</title>
+    <style>
+      @font-face {
+        font-family: "Excalifont";
+        src: url("./Excalifont-Regular.ttf") format("truetype");
+        font-weight: 400;
+        font-style: normal;
+        font-display: swap;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #121212;
+        color: #ececf2;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+
+      #loading {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        background: #121212;
+        color: #b8b5ff;
+        font-size: 14px;
+        z-index: 10;
+        transition: opacity 0.2s ease;
+      }
+
+      #loading.hidden {
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      .spinner {
+        width: 24px;
+        height: 24px;
+        border: 2.5px solid #2c2c35;
+        border-top-color: #8b87f5;
+        border-radius: 50%;
+        animation: spin 0.75s linear infinite;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      #error {
+        display: none;
+        max-width: 560px;
+        padding: 16px 20px;
+        border: 1px solid #f87171;
+        border-radius: 10px;
+        background: #232329;
+        color: #fca5a5;
+        font-family: monospace;
+        font-size: 13px;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="loading">
+      <div class="spinner"></div>
+      <div id="loading-label">Loading gpui-canvas…</div>
+      <div id="error"></div>
+    </div>
+
+    <script>
+      window.gpuiCanvasPrintSlides = function (svgsJson, pageW, pageH, title, bgHex) {
+        const svgs = JSON.parse(svgsJson);
+        const w = Math.max(1, Math.round(pageW));
+        const h = Math.max(1, Math.round(pageH));
+        const fontUrl = new URL("./Excalifont-Regular.ttf", window.location.href).href;
+
+        const popup = window.open("", "_blank");
+        if (!popup) {
+          throw new Error("Popup blocked — allow popups for this site to export PDF");
+        }
+
+        const safeTitle = String(title || "gpui-canvas")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+
+        const pagesHtml = svgs
+          .map((svg) => `<div class="slide">${svg}</div>`)
+          .join("\n");
+
+        popup.document.open();
+        popup.document.write(`<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>${safeTitle}</title>
+    <style>
+      @font-face {
+        font-family: "Excalifont";
+        src: url("${fontUrl}") format("truetype");
+        font-weight: 400;
+        font-style: normal;
+      }
+      @page {
+        size: ${w}px ${h}px;
+        margin: 0;
+      }
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: ${bgHex || "#ffffff"};
+      }
+      .slide {
+        width: ${w}px;
+        height: ${h}px;
+        page-break-after: always;
+        break-after: page;
+        overflow: hidden;
+      }
+      .slide:last-child {
+        page-break-after: auto;
+        break-after: auto;
+      }
+      .slide svg {
+        display: block;
+        width: ${w}px;
+        height: ${h}px;
+      }
+      @media screen {
+        body {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 16px;
+          padding: 16px;
+          background: #1e1e24;
+        }
+        .slide {
+          box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    ${pagesHtml}
+    <script>
+      (async () => {
+        try {
+          if (document.fonts && document.fonts.ready) {
+            await document.fonts.ready;
+          }
+        } finally {
+          setTimeout(() => window.print(), 100);
+        }
+      })();
+    <\/script>
+  </body>
+</html>`);
+        popup.document.close();
+      };
+    </script>
+
+    <script type="module">
+      import init from "./pkg/gpui_canvas.js";
+
+      const loading = document.getElementById("loading");
+      const label = document.getElementById("loading-label");
+      const errBox = document.getElementById("error");
+
+      try {
+        await init();
+        loading.classList.add("hidden");
+        setTimeout(() => loading.remove(), 250);
+      } catch (err) {
+        console.error("Failed to start gpui-canvas:", err);
+        label.textContent = "Failed to start gpui-canvas";
+        const spinner = loading.querySelector(".spinner");
+        if (spinner) spinner.remove();
+        errBox.style.display = "block";
+        errBox.textContent = String(err && err.stack ? err.stack : err);
+      }
+    </script>
+  </body>
+</html>

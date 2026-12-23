@@ -5,20 +5,20 @@ description: "Create, edit, validate, and open Excalidraw-style diagram JSON fil
 
 # gpui-canvas Diagram & Presentation Skill
 
-Generate clean, valid, visually balanced `.json` scene files and multi-slide presentations that open directly in **gpui-canvas** (and appear automatically in its hamburger menu library).
+Generate clean, valid, visually balanced `.gcanvas` scene files (JSON format; legacy `.json` also opens) and multi-slide presentations that open directly in **gpui-canvas** (and appear automatically in its hamburger menu library).
 
 ## File Locations & Launching
 
 - **Library directory:** `~/.local/share/gpui-canvas/` (or `$XDG_DATA_HOME/gpui-canvas/`).
-  - Save reusable diagrams here as `<slug>.json` (lowercase, hyphenated; avoid `settings.json`). They immediately appear under the app's **Previous diagrams** menu.
+  - Save reusable diagrams here as `<slug>.gcanvas` (lowercase, hyphenated). They immediately appear under the app's **Previous diagrams** menu.
   - To avoid overwriting existing user work, check existing files first or pick a fresh descriptive filename.
 - **Launch / open a diagram:**
   ```bash
-  /home/vegi/orca/projects/gpui-canvas/target/debug/gpui-canvas /path/to/diagram.json
+  gpui-canvas /path/to/diagram.gcanvas
   ```
-  (Or `cargo run -- /path/to/diagram.json` inside `/home/vegi/orca/projects/gpui-canvas`.)
-- **Live hot-reload:** `gpui-canvas` automatically watches the open JSON file every 350ms and reloads external changes cleanly (preserving the user's pan/zoom, active presentation slide, and pushing the prior version to Undo). Write atomically (`tmp` + `rename`) when iterating on a diagram that is already open — no restart needed!
-- **Presentation mode:** Inside the app, press **`Ctrl+Shift+P`** (or click the Play button in the top-right pill). Navigate slides with `→` / `←` / `Space` / `1`–`9`, exit with `Esc`.
+  (Installed at `~/.local/bin/gpui-canvas`, or run `cargo run -- /path/to/diagram.gcanvas` inside `/home/vegi/orca/projects/gpui-canvas`.)
+- **Live hot-reload:** `gpui-canvas` automatically watches the open `.gcanvas` file every 350ms and reloads external changes cleanly (preserving the user's pan/zoom, active presentation slide, and pushing the prior version to Undo). Write atomically (`tmp` + `rename`) when iterating on a diagram that is already open — no restart needed!
+- **Presentation mode:** Inside the app, press **`Ctrl+Shift+P`** (or click the Play button in the top-right pill). Navigate slides with `→` / `←` / `Space` / `1`–`9`, exit with `Esc`. Export slides to PDF with **`Ctrl+Shift+E`** (or `gpui-canvas --export-pdf /path/to/deck.gcanvas`).
 
 ## Scene JSON Schema (`version: 1`)
 
@@ -126,14 +126,14 @@ Make diagrams look hand-crafted, airy, and readable:
 Always validate generated JSON before finishing:
 
 ```bash
-python3 /home/vegi/orca/projects/gpui-canvas/skill/validate_scene.py /path/to/diagram.json
+python3 /home/vegi/orca/projects/gpui-canvas/skill/validate_scene.py /path/to/diagram.gcanvas
 ```
 
 If validation reports any errors (missing fields, duplicate IDs, bad `next_id`, invalid colors/enums, out-of-range opacity, text overflowing frames), fix them and re-run until it prints `OK`.
 
 ## Workflow
 
-1. **Choose the output path:** `~/.local/share/gpui-canvas/<slug>.json` unless the user specifies another path.
+1. **Choose the output path:** `~/.local/share/gpui-canvas/<slug>.gcanvas` unless the user specifies another path.
 2. **Write a small Python script** (in scratch or `/tmp`) to compute exact coordinates, box sizes, centered text positions, and arrow endpoints — avoid hand-calculating large layouts.
 3. **Validate** with `skill/validate_scene.py`.
 4. **Report** the saved path, slide/element summary, and offer the launch command (or launch it directly if asked).

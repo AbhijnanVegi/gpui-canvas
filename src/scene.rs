@@ -113,8 +113,14 @@ impl FontFamily {
     pub fn gpui_name(self) -> &'static str {
         match self {
             FontFamily::Hand => "Excalifont",
+            #[cfg(not(target_family = "wasm"))]
             FontFamily::Sans => "sans-serif",
+            #[cfg(target_family = "wasm")]
+            FontFamily::Sans => "DejaVu Sans",
+            #[cfg(not(target_family = "wasm"))]
             FontFamily::Mono => "monospace",
+            #[cfg(target_family = "wasm")]
+            FontFamily::Mono => "DejaVu Sans Mono",
         }
     }
 
