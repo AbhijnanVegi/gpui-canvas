@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use crate::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render,
-    ScrollEvent, Styled, Window, div, prelude::FluentBuilder as _, px,
+    ClipboardItem, Context, CursorStyle, DispatchPhase, FocusHandle, Focusable, HitboxBehavior,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, PinchEvent, Render, ScrollEvent, Styled,
+    TouchDragEvent, TouchPhase, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::geometry::{Rect, Vec2, Viewport, constrain_square, snap_angle_45};
@@ -139,6 +140,7 @@ pub struct CanvasApp {
     pub dirty: bool,
     pub menu_open: bool,
     pub help_open: bool,
+    pub mobile_inspector_open: bool,
     pub recent_diagrams: Vec<SavedDiagram>,
     pub dark_mode: bool,
     pub show_grid: bool,
@@ -230,6 +232,7 @@ impl CanvasApp {
             dirty: false,
             menu_open: false,
             help_open: false,
+            mobile_inspector_open: false,
             recent_diagrams: Vec::new(),
             dark_mode: settings.dark_mode,
             show_grid: settings.show_grid,
@@ -267,13 +270,42 @@ impl CanvasApp {
         self.text_edit.is_some()
     }
 
+    pub fn is_compact_viewport(&self) -> bool {
+        self.last_viewport_size.x > 0.0 && self.last_viewport_size.x < 768.0
+    }
+
+    pub fn is_narrow_phone(&self) -> bool {
+        self.last_viewport_size.x > 0.0 && self.last_viewport_size.x < 480.0
+    }
+
+    fn presentation_padding(&self) -> f32 {
+        if self.is_compact_viewport() { 12.0 } else { 48.0 }
+    }
+
+    pub fn toggle_mobile_inspector(&mut self, cx: &mut Context<Self>) {
+        self.mobile_inspector_open = !self.mobile_inspector_open;
+        if self.mobile_inspector_open {
+            self.menu_open = false;
+            self.help_open = false;
+        }
+        cx.notify();
+    }
+
+    pub fn has_inspector_content(&self) -> bool {
+        !self.selected_ids.is_empty()
+            || !matches!(self.tool, Tool::Select | Tool::Hand | Tool::Eraser)
+    }
+
     pub fn show_inspector(&self) -> bool {
         self.presentation.is_none()
             && !self.menu_open
             && !self.help_open
             && !self.is_editing_text()
-            && (!self.selected_ids.is_empty()
-                || !matches!(self.tool, Tool::Select | Tool::Hand | Tool::Eraser))
+            && if self.is_compact_viewport() {
+                self.mobile_inspector_open
+            } else {
+                self.has_inspector_content()
+            }
     }
 
     pub fn is_presenting(&self) -> bool {
@@ -312,8 +344,11 @@ impl CanvasApp {
             .unwrap_or(0);
 
         let saved_viewport = self.scene.viewport;
-        let target_vp =
-            Viewport::fit_rect(slides[initial_idx].1, self.last_viewport_size, 48.0);
+        let target_vp = Viewport::fit_rect(
+            slides[initial_idx].1,
+            self.last_viewport_size,
+            self.presentation_padding(),
+        );
         self.presentation = Some(PresentationState {
             slides,
             index: initial_idx,
@@ -332,39 +367,42 @@ impl CanvasApp {
     }
 
     pub fn present_next(&mut self, cx: &mut Context<Self>) {
+        let pad = self.presentation_padding();
         let Some(pres) = &mut self.presentation else {
             return;
         };
         if pres.index + 1 < pres.slides.len() {
             pres.index += 1;
             let rect = pres.slides[pres.index].1;
-            let target = Viewport::fit_rect(rect, self.last_viewport_size, 48.0);
+            let target = Viewport::fit_rect(rect, self.last_viewport_size, pad);
             self.animate_camera_to(target, 280);
             cx.notify();
         }
     }
 
     pub fn present_prev(&mut self, cx: &mut Context<Self>) {
+        let pad = self.presentation_padding();
         let Some(pres) = &mut self.presentation else {
             return;
         };
         if pres.index > 0 {
             pres.index -= 1;
             let rect = pres.slides[pres.index].1;
-            let target = Viewport::fit_rect(rect, self.last_viewport_size, 48.0);
+            let target = Viewport::fit_rect(rect, self.last_viewport_size, pad);
             self.animate_camera_to(target, 280);
             cx.notify();
         }
     }
 
     pub fn present_goto(&mut self, index: usize, cx: &mut Context<Self>) {
+        let pad = self.presentation_padding();
         let Some(pres) = &mut self.presentation else {
             return;
         };
         if index < pres.slides.len() && index != pres.index {
             pres.index = index;
             let rect = pres.slides[pres.index].1;
-            let target = Viewport::fit_rect(rect, self.last_viewport_size, 48.0);
+            let target = Viewport::fit_rect(rect, self.last_viewport_size, pad);
             self.animate_camera_to(target, 280);
             cx.notify();
         }
@@ -833,7 +871,12 @@ impl CanvasApp {
                 let rect = next_slides[idx].1;
                 pres.slides = next_slides;
                 pres.index = idx;
-                let target = Viewport::fit_rect(rect, self.last_viewport_size, 48.0);
+                let pad = if self.last_viewport_size.x > 0.0 && self.last_viewport_size.x < 768.0 {
+                    12.0
+                } else {
+                    48.0
+                };
+                let target = Viewport::fit_rect(rect, self.last_viewport_size, pad);
                 self.animate_camera_to(target, 220);
             }
         }
@@ -2336,6 +2379,97 @@ impl CanvasApp {
         cx.notify();
     }
 
+    fn on_pinch(&mut self, ev: &PinchEvent, cx: &mut Context<Self>) {
+        if self.is_presenting() {
+            return;
+        }
+        if ev.phase == TouchPhase::Started {
+            self.drag = None;
+        }
+        let anchor = Vec2::new(f32::from(ev.position.x), f32::from(ev.position.y));
+        let factor = (1.0 + ev.delta).clamp(0.5, 2.0);
+        self.scene.viewport.zoom_at(anchor, factor);
+        cx.notify();
+    }
+
+    fn on_touch_drag(
+        &mut self,
+        ev: &TouchDragEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_presenting() {
+            match ev.phase {
+                TouchPhase::Started => {
+                    window.prevent_default();
+                }
+                TouchPhase::Ended => {
+                    let dx = f32::from(ev.position.x - ev.start_position.x);
+                    let dy = f32::from(ev.position.y - ev.start_position.y);
+                    if dx.abs() > 48.0 && dx.abs() > dy.abs() * 1.35 {
+                        if dx < 0.0 {
+                            self.present_next(cx);
+                        } else {
+                            self.present_prev(cx);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.menu_open || self.help_open || self.is_editing_text() {
+            return;
+        }
+
+        match ev.phase {
+            TouchPhase::Started => {
+                // Hand pans via GPUI's native scroll+momentum; Text taps open the virtual keyboard.
+                if matches!(self.tool, Tool::Hand | Tool::Text) {
+                    return;
+                }
+                let start_screen =
+                    Vec2::new(f32::from(ev.start_position.x), f32::from(ev.start_position.y));
+                let world = self.scene.viewport.screen_to_world(start_screen);
+                if self.tool == Tool::Select {
+                    let tol = 14.0 / self.scene.viewport.zoom.max(0.25);
+                    let on_handle = self.hit_test_single_selection_handle(world).is_some();
+                    let on_el = hit_test_scene(&self.scene, world, tol).is_some();
+                    if !on_handle && !on_el {
+                        // Touching empty canvas in Select mode lets users pan smoothly with one finger.
+                        return;
+                    }
+                }
+                window.prevent_default();
+                let down = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: ev.start_position,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                self.on_pointer_down(MouseButton::Left, &down, window, cx);
+            }
+            TouchPhase::Moved => {
+                if self.drag.is_some() {
+                    let mv = MouseMoveEvent {
+                        position: ev.position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    };
+                    self.on_pointer_move(&mv, cx);
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if self.drag.is_some() {
+                    self.finish_drag();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
@@ -2710,7 +2844,35 @@ impl Render for CanvasApp {
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                         this.on_scroll(ev, cx);
                     }))
-                    .child(canvas_layer(snapshot)),
+                    .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
+                        this.on_pinch(ev, cx);
+                    }))
+                    .child(canvas_layer(snapshot))
+                    .child({
+                        let weak = cx.weak_entity();
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _cx| {
+                                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                                let weak = weak.clone();
+                                window.on_mouse_event(
+                                    move |event: &TouchDragEvent, phase, window, cx| {
+                                        if phase != DispatchPhase::Bubble
+                                            || !hitbox.is_hovered(window)
+                                        {
+                                            return;
+                                        }
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.on_touch_drag(event, window, cx);
+                                        });
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                    }),
             )
             .when(
                 !presenting && self.scene.elements.is_empty() && !self.is_editing_text(),
@@ -2720,14 +2882,14 @@ impl Render for CanvasApp {
                 d.child(ui::render_file_badge(self, &theme, cx))
                     .child(ui::render_toolbar(self, &theme, cx))
                     .child(ui::render_actions(self, &theme, cx))
-                    .when(self.menu_open, |d| {
-                        d.child(ui::render_menu_popover(self, &theme, cx))
-                    })
+                    .child(ui::render_bottom_left_controls(self, &theme, cx))
+                    .child(ui::render_status_pill(self, &theme, cx))
                     .when(self.show_inspector(), |d| {
                         d.child(ui::render_inspector(self, &theme, cx))
                     })
-                    .child(ui::render_bottom_left_controls(self, &theme, cx))
-                    .child(ui::render_status_pill(self, &theme, cx))
+                    .when(self.menu_open, |d| {
+                        d.child(ui::render_menu_popover(self, &theme, cx))
+                    })
             })
             .when(presenting, |d| {
                 d.child(ui::render_presentation_hud(self, &theme, cx))

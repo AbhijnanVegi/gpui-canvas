@@ -53,11 +53,17 @@ pub fn render_file_badge(
     let name = file_name(&app.file_path);
     let dirty = app.dirty;
     let open = app.menu_open;
+    let narrow = app.is_narrow_phone();
+    let pad = if app.is_compact_viewport() {
+        12.0
+    } else {
+        16.0
+    };
     floating_card(theme)
         .id("file-menu-btn")
         .absolute()
-        .top(px(16.0))
-        .left(px(16.0))
+        .top(px(pad))
+        .left(px(pad))
         .h(px(38.0))
         .px_2p5()
         .cursor_pointer()
@@ -79,13 +85,17 @@ pub fn render_file_badge(
             15.0,
             if open { theme.accent } else { theme.text_muted },
         ))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if open { theme.accent } else { theme.text })
-                .child(name),
-        )
+        .when(!narrow, |d| {
+            d.child(
+                div()
+                    .max_w(px(160.0))
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if open { theme.accent } else { theme.text })
+                    .child(name),
+            )
+        })
         .when(dirty, |d| {
             d.child(
                 div()
@@ -219,11 +229,17 @@ pub fn render_menu_popover(
         );
     }
 
+    let compact = app.is_compact_viewport();
+    let sc = |s: &'static str| if compact { "" } else { s };
+    let max_menu_h = (app.last_viewport_size.y - 84.0).max(200.0);
     floating_card(theme)
+        .id("menu-popover")
         .absolute()
-        .top(px(62.0))
-        .left(px(16.0))
-        .w(px(252.0))
+        .top(px(if compact { 58.0 } else { 62.0 }))
+        .left(px(if compact { 12.0 } else { 16.0 }))
+        .w(px(if compact { 232.0 } else { 252.0 }))
+        .max_h(px(max_menu_h))
+        .overflow_y_scroll()
         .p_2()
         .flex()
         .flex_col()
@@ -245,7 +261,7 @@ pub fn render_menu_popover(
             "menu-save",
             Icon::Save,
             "Save",
-            "Ctrl+S",
+            sc("Ctrl+S"),
             theme,
             false,
             cx,
@@ -256,7 +272,7 @@ pub fn render_menu_popover(
                 "menu-open-file",
                 Icon::ExportSvg,
                 "Import .gcanvas",
-                "Ctrl+O",
+                sc("Ctrl+O"),
                 theme,
                 false,
                 cx,
@@ -287,7 +303,7 @@ pub fn render_menu_popover(
             "menu-present",
             Icon::Play,
             "Present slides",
-            "Ctrl+Shift+P",
+            sc("Ctrl+Shift+P"),
             theme,
             false,
             cx,
@@ -297,7 +313,7 @@ pub fn render_menu_popover(
             "menu-copy-svg",
             Icon::Copy,
             "Copy as SVG",
-            "Ctrl+Shift+C",
+            sc("Ctrl+Shift+C"),
             theme,
             false,
             cx,
@@ -311,7 +327,7 @@ pub fn render_menu_popover(
             } else {
                 "Show dot grid"
             },
-            "Ctrl+'",
+            sc("Ctrl+'"),
             theme,
             false,
             cx,
@@ -337,7 +353,7 @@ pub fn render_menu_popover(
             "menu-svg",
             Icon::ExportSvg,
             "Export SVG",
-            "Ctrl+E",
+            sc("Ctrl+E"),
             theme,
             false,
             cx,
@@ -347,7 +363,7 @@ pub fn render_menu_popover(
             "menu-pdf",
             Icon::ExportPdf,
             "Export PDF",
-            "Ctrl+Shift+E",
+            sc("Ctrl+Shift+E"),
             theme,
             false,
             cx,
@@ -456,17 +472,22 @@ pub fn render_toolbar(
 ) -> impl IntoElement {
     let active_tool = app.tool;
     let locked = app.tool_locked;
+    let compact = app.is_compact_viewport();
+    let btn_sz = if compact { 29.0 } else { 36.0 };
 
     let panel = floating_card(theme)
-        .p(px(4.0))
+        .id("toolbar-scroll")
+        .when(compact, |el| el.max_w_full().overflow_x_scroll())
+        .p(px(if compact { 3.0 } else { 4.0 }))
         .flex()
         .items_center()
-        .gap(px(2.0))
+        .gap(px(if compact { 1.5 } else { 2.0 }))
         .child(
             div()
                 .id("tool-lock")
-                .w(px(34.0))
-                .h(px(34.0))
+                .flex_shrink_0()
+                .w(px(if compact { 28.0 } else { 34.0 }))
+                .h(px(if compact { 30.0 } else { 34.0 }))
                 .rounded(px(8.0))
                 .cursor_pointer()
                 .flex()
@@ -497,8 +518,9 @@ pub fn render_toolbar(
             div()
                 .id(("tool", idx))
                 .relative()
-                .w(px(36.0))
-                .h(px(36.0))
+                .flex_shrink_0()
+                .w(px(btn_sz))
+                .h(px(btn_sz))
                 .rounded(px(8.0))
                 .cursor_pointer()
                 .flex()
@@ -516,28 +538,29 @@ pub fn render_toolbar(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_tool(tool, cx);
                 }))
-                .child(icon(Icon::Tool(tool), 17.0, fg))
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(4.0))
-                        .bottom(px(2.0))
-                        .text_size(px(9.0))
-                        .text_color(if is_active {
-                            theme.accent
-                        } else {
-                            theme.text_muted
-                        })
-                        .opacity(0.75)
-                        .child(format!("{}", tool.badge())),
-                )
+                .child(icon(Icon::Tool(tool), if compact { 16.0 } else { 17.0 }, fg))
+                .when(!compact, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(px(4.0))
+                            .bottom(px(2.0))
+                            .text_size(px(9.0))
+                            .text_color(if is_active {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            })
+                            .opacity(0.75)
+                            .child(format!("{}", tool.badge())),
+                    )
+                })
         }));
 
     div()
         .absolute()
-        .top(px(16.0))
-        .left_0()
-        .right_0()
+        .when(compact, |d| d.bottom(px(12.0)).left(px(10.0)).right(px(10.0)))
+        .when(!compact, |d| d.top(px(16.0)).left_0().right_0())
         .flex()
         .justify_center()
         .child(panel)
@@ -551,10 +574,12 @@ pub fn render_actions(
 ) -> impl IntoElement {
     let theme_icon = if app.dark_mode { Icon::Sun } else { Icon::Moon };
     let slides = app.slide_count();
+    let compact = app.is_compact_viewport();
+    let pad = if compact { 12.0 } else { 16.0 };
     floating_card(theme)
         .absolute()
-        .top(px(16.0))
-        .right(px(16.0))
+        .top(px(pad))
+        .right(px(pad))
         .p(px(4.0))
         .flex()
         .items_center()
@@ -600,10 +625,18 @@ pub fn render_actions(
                     )
                 }),
         )
-        .child(v_sep(theme))
-        .child(icon_btn("btn-paste", Icon::Paste, true, theme, cx, |t, cx| {
-            t.paste_from_clipboard(cx);
-        }))
+        .when(!compact, |d| {
+            d.child(v_sep(theme)).child(icon_btn(
+                "btn-paste",
+                Icon::Paste,
+                true,
+                theme,
+                cx,
+                |t, cx| {
+                    t.paste_from_clipboard(cx);
+                },
+            ))
+        })
         .child(v_sep(theme))
         .child(icon_btn("btn-theme", theme_icon, true, theme, cx, |t, cx| {
             t.toggle_theme(cx);
@@ -630,15 +663,17 @@ pub fn render_presentation_hud(
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| format!("Slide {}", idx + 1));
 
+    let narrow = app.is_narrow_phone();
     div()
         .absolute()
-        .bottom(px(24.0))
-        .left_0()
-        .right_0()
+        .bottom(px(if app.is_compact_viewport() { 16.0 } else { 24.0 }))
+        .left(px(12.0))
+        .right(px(12.0))
         .flex()
         .justify_center()
         .child(
             floating_card(theme)
+                .max_w_full()
                 .p(px(4.0))
                 .flex()
                 .items_center()
@@ -653,23 +688,29 @@ pub fn render_presentation_hud(
                 ))
                 .child(
                     div()
-                        .px_2p5()
+                        .px(px(if narrow { 6.0 } else { 10.0 }))
                         .flex()
                         .items_center()
                         .gap_2()
+                        .min_w_0()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.accent)
                                 .child(format!("{} / {total}", idx + 1)),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child(title),
-                        ),
+                        .when(!narrow, |d| {
+                            d.child(
+                                div()
+                                    .max_w(px(260.0))
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(title),
+                            )
+                        }),
                 )
                 .child(icon_btn(
                     "pres-next",
@@ -726,11 +767,19 @@ pub fn render_inspector(
     let has_group = app.has_grouped_selection();
     let is_locked = app.selection_is_locked();
 
+    let compact = app.is_compact_viewport();
+    let max_h = (app.last_viewport_size.y * 0.48).clamp(180.0, 420.0);
     floating_card(theme)
+        .id("inspector-card")
         .absolute()
-        .top(px(66.0))
-        .left(px(16.0))
-        .w(px(214.0))
+        .when(!compact, |d| d.top(px(66.0)).left(px(16.0)).w(px(214.0)))
+        .when(compact, |d| {
+            d.bottom(px(108.0))
+                .left(px(12.0))
+                .right(px(12.0))
+                .max_h(px(max_h))
+                .overflow_y_scroll()
+        })
         .p_2p5()
         .flex()
         .flex_col()
@@ -1244,27 +1293,66 @@ pub fn render_bottom_left_controls(
     let pct = (app.scene.viewport.zoom * 100.0).round() as i32;
     let can_undo = app.history.can_undo();
     let can_redo = app.history.can_redo();
+    let compact = app.is_compact_viewport();
+    let style_open = app.mobile_inspector_open;
 
     div()
         .absolute()
-        .bottom(px(16.0))
-        .left(px(16.0))
+        .bottom(px(if compact { 62.0 } else { 16.0 }))
+        .left(px(if compact { 12.0 } else { 16.0 }))
         .flex()
         .items_center()
-        .gap_2p5()
+        .gap(px(if compact { 8.0 } else { 10.0 }))
+        .when(compact, |d| {
+            d.child(
+                floating_card(theme)
+                    .id("btn-mobile-style")
+                    .h(px(36.0))
+                    .px_2p5()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(style_open, |el| {
+                        el.bg(theme.surface_active).border_color(theme.selection)
+                    })
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_mobile_inspector(cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded_full()
+                            .bg(swatch_hsla(parse_hex_rgb(&app.style.stroke_color), theme)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if style_open { theme.accent } else { theme.text })
+                            .child("Style"),
+                    ),
+            )
+        })
         .child(
             floating_card(theme)
                 .p(px(3.0))
                 .flex()
                 .items_center()
                 .gap(px(2.0))
-                .child(icon_btn("btn-zoom-out", Icon::Minus, true, theme, cx, |t, cx| {
-                    t.zoom_by(1.0 / 1.2, None, cx);
-                }))
+                .when(!compact, |d| {
+                    d.child(icon_btn("btn-zoom-out", Icon::Minus, true, theme, cx, |t, cx| {
+                        t.zoom_by(1.0 / 1.2, None, cx);
+                    }))
+                })
                 .child(
                     div()
                         .id("btn-zoom-reset")
-                        .min_w(px(50.0))
+                        .min_w(px(if compact { 44.0 } else { 50.0 }))
                         .h(px(30.0))
                         .px_1p5()
                         .rounded(px(7.0))
@@ -1284,9 +1372,11 @@ pub fn render_bottom_left_controls(
                         }))
                         .child(format!("{pct}%")),
                 )
-                .child(icon_btn("btn-zoom-in", Icon::Plus, true, theme, cx, |t, cx| {
-                    t.zoom_by(1.2, None, cx);
-                })),
+                .when(!compact, |d| {
+                    d.child(icon_btn("btn-zoom-in", Icon::Plus, true, theme, cx, |t, cx| {
+                        t.zoom_by(1.2, None, cx);
+                    }))
+                }),
         )
         .child(
             floating_card(theme)
@@ -1322,22 +1412,25 @@ pub fn render_status_pill(
         format!("{count} objects")
     };
 
+    let compact = app.is_compact_viewport();
     floating_card(theme)
         .absolute()
-        .bottom(px(16.0))
-        .right(px(16.0))
+        .bottom(px(if compact { 62.0 } else { 16.0 }))
+        .right(px(if compact { 12.0 } else { 16.0 }))
         .p(px(3.0))
         .flex()
         .items_center()
         .gap(px(2.0))
-        .child(
-            div()
-                .px_2p5()
-                .text_xs()
-                .text_color(theme.text_muted)
-                .child(text),
-        )
-        .child(v_sep(theme))
+        .when(!compact, |d| {
+            d.child(
+                div()
+                    .px_2p5()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(text),
+            )
+            .child(v_sep(theme))
+        })
         .child(icon_btn("btn-help", Icon::Help, true, theme, cx, |t, cx| {
             t.toggle_help(cx);
         }))
@@ -1388,7 +1481,12 @@ pub fn render_help_modal(
         }))
         .child(
             floating_card(theme)
-                .w(px(380.0))
+                .id("help-modal-card")
+                .mx_3()
+                .w_full()
+                .max_w(px(380.0))
+                .max_h(px(540.0))
+                .overflow_y_scroll()
                 .p_4()
                 .flex()
                 .flex_col()
@@ -1504,13 +1602,14 @@ pub fn render_toast(toast: &Toast, theme: &CanvasTheme) -> impl IntoElement {
 
     div()
         .absolute()
-        .bottom(px(64.0))
-        .left_0()
-        .right_0()
+        .bottom(px(110.0))
+        .left(px(12.0))
+        .right(px(12.0))
         .flex()
         .justify_center()
         .child(
             div()
+                .max_w_full()
                 .px_3p5()
                 .py_1p5()
                 .rounded(px(10.0))
@@ -1527,6 +1626,7 @@ pub fn render_toast(toast: &Toast, theme: &CanvasTheme) -> impl IntoElement {
 
 fn floating_card(theme: &CanvasTheme) -> gpui::Div {
     div()
+        .occlude()
         .rounded(px(11.0))
         .bg(theme.panel_bg)
         .border_1()

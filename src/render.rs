@@ -1058,12 +1058,12 @@ fn paint_multiline_text(
     cx: &mut App,
 ) {
     let screen_fs = font_size_world * vp.zoom;
-    if screen_fs < 4.5 {
+    if screen_fs < 2.5 {
         return;
     }
-    let font_size = px(screen_fs.clamp(6.0, 220.0));
+    let font_size = px(screen_fs.clamp(3.0, 220.0));
     let line_height =
-        px((font_size_world * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE) * vp.zoom).clamp(8.0, 280.0));
+        px((font_size_world * (TEXT_LINE_HEIGHT / TEXT_FONT_SIZE) * vp.zoom).clamp(4.0, 280.0));
     let text_font = font(family.gpui_name());
     let origin = vp.world_to_screen(position);
     let view_top = view_bounds.top();
