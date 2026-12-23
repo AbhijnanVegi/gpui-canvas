@@ -1,13 +1,15 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use crate::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardItem, Context, CursorStyle, DispatchPhase, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, PinchEvent, Render, ScrollEvent, Styled,
-    TouchDragEvent, TouchPhase, Window, canvas, div, prelude::FluentBuilder as _, px,
+    Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PinchEvent,
+    Pixels, Point, Render, ScrollEvent, Styled, TouchDragEvent, TouchPhase, UTF16Selection,
+    Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::geometry::{Rect, Vec2, Viewport, constrain_square, snap_angle_45};
@@ -111,9 +113,32 @@ struct TextEditState {
     editing_id: Option<u64>,
     position: Vec2,
     content: String,
+    marked_range: Option<Range<usize>>,
     font_size: f32,
     style: Style,
     is_frame_title: bool,
+}
+
+fn byte_to_utf16(s: &str, byte_idx: usize) -> usize {
+    let clamped = byte_idx.min(s.len());
+    s[..clamped].encode_utf16().count()
+}
+
+fn utf16_to_byte(s: &str, utf16_idx: usize) -> usize {
+    let mut u16_count = 0;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_count >= utf16_idx {
+            return byte_idx;
+        }
+        u16_count += ch.len_utf16();
+    }
+    s.len()
+}
+
+fn utf16_range_to_bytes(s: &str, range: Range<usize>) -> Range<usize> {
+    let start = utf16_to_byte(s, range.start);
+    let end = utf16_to_byte(s, range.end).max(start);
+    start..end
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +189,156 @@ pub struct CanvasApp {
 impl Focusable for CanvasApp {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for CanvasApp {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let edit = self.text_edit.as_ref()?;
+        let range = utf16_range_to_bytes(&edit.content, range_utf16);
+        *adjusted_range = Some(byte_to_utf16(&edit.content, range.start)..byte_to_utf16(&edit.content, range.end));
+        Some(edit.content[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let edit = self.text_edit.as_ref()?;
+        let end = edit.content.encode_utf16().count();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let edit = self.text_edit.as_ref()?;
+        let r = edit.marked_range.as_ref()?;
+        Some(byte_to_utf16(&edit.content, r.start)..byte_to_utf16(&edit.content, r.end))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        if let Some(edit) = &mut self.text_edit {
+            edit.marked_range = None;
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = &mut self.text_edit else {
+            return;
+        };
+        let range = if let Some(r16) = range_utf16 {
+            utf16_range_to_bytes(&edit.content, r16)
+        } else if let Some(mr) = edit.marked_range.take() {
+            let s = mr.start.min(edit.content.len());
+            let e = mr.end.min(edit.content.len()).max(s);
+            s..e
+        } else {
+            let end = edit.content.len();
+            end..end
+        };
+        edit.marked_range = None;
+        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+        if edit.is_frame_title && clean.contains('\n') {
+            let head = clean.split('\n').next().unwrap_or("");
+            edit.content.replace_range(range, head);
+            self.commit_text_edit();
+        } else {
+            edit.content.replace_range(range, &clean);
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = &mut self.text_edit else {
+            return;
+        };
+        let range = if let Some(r16) = range_utf16 {
+            utf16_range_to_bytes(&edit.content, r16)
+        } else if let Some(mr) = edit.marked_range.take() {
+            let s = mr.start.min(edit.content.len());
+            let e = mr.end.min(edit.content.len()).max(s);
+            s..e
+        } else {
+            let end = edit.content.len();
+            end..end
+        };
+        let clean = new_text.replace("\r\n", "\n").replace('\r', "\n");
+        let start = range.start;
+        edit.content.replace_range(range, &clean);
+        edit.marked_range = if clean.is_empty() {
+            None
+        } else {
+            Some(start..(start + clean.len()))
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let edit = self.text_edit.as_ref()?;
+        let vp = self.scene.viewport;
+        let origin = vp.world_to_screen(edit.position);
+        let h = (edit.font_size * 1.3 * vp.zoom).clamp(16.0, 200.0);
+        Some(Bounds::new(
+            gpui::point(px(origin.x), px(origin.y)),
+            gpui::size(px(2.0), px(h)),
+        )
+        .intersect(&element_bounds))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let edit = self.text_edit.as_ref()?;
+        Some(edit.content.encode_utf16().count())
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let edit = self.text_edit.as_ref()?;
+        Some(edit.content.encode_utf16().count())
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.text_edit.is_some()
     }
 }
 
@@ -1666,6 +1841,7 @@ impl CanvasApp {
                 editing_id: Some(id),
                 position,
                 content,
+                marked_range: None,
                 font_size,
                 style: el.style,
                 is_frame_title: false,
@@ -1678,6 +1854,7 @@ impl CanvasApp {
                 editing_id: Some(id),
                 position: Vec2::new(r.left() + 2.0, r.top() - 26.0),
                 content: title,
+                marked_range: None,
                 font_size: 14.0,
                 style: Style {
                     font_family: FontFamily::Sans,
@@ -1881,6 +2058,7 @@ impl CanvasApp {
                                 editing_id: None,
                                 position: Vec2::new(c.x - 40.0, c.y - self.text_font_size_default * 0.65),
                                 content: String::new(),
+                                marked_range: None,
                                 font_size: self.text_font_size_default,
                                 style,
                                 is_frame_title: false,
@@ -1894,6 +2072,7 @@ impl CanvasApp {
                             editing_id: None,
                             position: world,
                             content: String::new(),
+                            marked_range: None,
                             font_size: self.text_font_size_default,
                             style: self.style.clone(),
                             is_frame_title: false,
@@ -2002,6 +2181,7 @@ impl CanvasApp {
                     editing_id: None,
                     position: world,
                     content: String::new(),
+                    marked_range: None,
                     font_size: self.text_font_size_default,
                     style: self.style.clone(),
                     is_frame_title: false,
@@ -2435,9 +2615,15 @@ impl CanvasApp {
                 if self.tool == Tool::Select {
                     let tol = 14.0 / self.scene.viewport.zoom.max(0.25);
                     let on_handle = self.hit_test_single_selection_handle(world).is_some();
-                    let on_el = hit_test_scene(&self.scene, world, tol).is_some();
-                    if !on_handle && !on_el {
-                        // Touching empty canvas in Select mode lets users pan smoothly with one finger.
+                    let hit_id = hit_test_scene(&self.scene, world, tol);
+                    let hit_text = hit_id.is_some_and(|id| {
+                        self.scene
+                            .find(id)
+                            .is_some_and(|e| matches!(e.kind, ElementKind::Text { .. }))
+                    });
+                    if (!on_handle && hit_id.is_none()) || hit_text {
+                        // Empty canvas pans smoothly with 1 finger; text taps let GPUI deliver
+                        // real taps/double-taps without blocking virtual keyboard summoning.
                         return;
                     }
                 }
@@ -2528,11 +2714,13 @@ impl CanvasApp {
                 }
             }
             if key == "escape" {
+                cx.stop_propagation();
                 self.commit_text_edit();
                 cx.notify();
                 return;
             }
             if key == "enter" {
+                cx.stop_propagation();
                 if edit.is_frame_title {
                     self.commit_text_edit();
                 } else {
@@ -2542,31 +2730,42 @@ impl CanvasApp {
                 return;
             }
             if key == "backspace" {
+                cx.stop_propagation();
+                edit.marked_range = None;
                 edit.content.pop();
                 cx.notify();
                 return;
             }
-            if key == "space" {
-                edit.content.push(' ');
-                cx.notify();
+            #[cfg(target_family = "wasm")]
+            {
+                // On web, printable text (including space, IME, autocorrect, emoji, and mobile
+                // virtual keyboards) flows through `EntityInputHandler::replace_text_in_range`.
                 return;
             }
-            if !alt {
-                if let Some(ch) = &ev.keystroke.key_char {
-                    if !ch.chars().any(|c| c.is_control()) {
-                        edit.content.push_str(ch);
+            #[cfg(not(target_family = "wasm"))]
+            {
+                if key == "space" {
+                    edit.content.push(' ');
+                    cx.notify();
+                    return;
+                }
+                if !alt {
+                    if let Some(ch) = &ev.keystroke.key_char {
+                        if !ch.chars().any(|c| c.is_control()) {
+                            edit.content.push_str(ch);
+                            cx.notify();
+                        }
+                    } else if key.chars().count() == 1 {
+                        let s = if shift {
+                            key.to_uppercase()
+                        } else {
+                            key.to_string()
+                        };
+                        edit.content.push_str(&s);
                         cx.notify();
                     }
-                } else if key.chars().count() == 1 {
-                    let s = if shift {
-                        key.to_uppercase()
-                    } else {
-                        key.to_string()
-                    };
-                    edit.content.push_str(&s);
-                    cx.notify();
+                    return;
                 }
-                return;
             }
         }
 
@@ -2850,10 +3049,20 @@ impl Render for CanvasApp {
                     .child(canvas_layer(snapshot))
                     .child({
                         let weak = cx.weak_entity();
+                        let entity = cx.entity();
+                        let focus_handle = self.focus_handle.clone();
+                        let editing_text = self.text_edit.is_some();
                         canvas(
                             |_, _, _| {},
-                            move |_bounds, _, window, _cx| {
+                            move |bounds, _, window, cx| {
                                 ui::reset_chrome_bounds();
+                                if editing_text {
+                                    window.handle_input(
+                                        &focus_handle,
+                                        ElementInputHandler::new(bounds, entity.clone()),
+                                        cx,
+                                    );
+                                }
                                 let weak = weak.clone();
                                 window.on_mouse_event(
                                     move |event: &TouchDragEvent, phase, window, cx| {
