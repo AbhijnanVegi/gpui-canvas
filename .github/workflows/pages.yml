@@ -36,6 +36,12 @@ jobs:
           install -m 755 "/tmp/wasm-bindgen-${VER}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
           wasm-bindgen --version
 
+      - name: Install wasmshake CLI
+        run: |
+          curl -fsSL "https://github.com/sudo-kw/wasmshake/releases/download/v0.10.0/wasmshake-v0.10.0-linux-x64.tar.gz" | tar -xz -C /tmp
+          install -m 755 /tmp/wasmshake /usr/local/bin/wasmshake
+          rm -rf /tmp/wasmshake /tmp/LICENSE /tmp/README.md
+
       - name: Build web app
         run: ./scripts/build-web.sh
 

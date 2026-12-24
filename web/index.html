@@ -11,6 +11,14 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="theme-color" content="#121212" />
     <title>gpui-canvas</title>
+    <link rel="modulepreload" href="./pkg/gpui_canvas.js" />
+    <link
+      rel="preload"
+      href="./pkg/gpui_canvas_bg.wasm"
+      as="fetch"
+      type="application/wasm"
+      crossorigin
+    />
     <style>
       @font-face {
         font-family: "Excalifont";
@@ -77,6 +85,22 @@
         }
       }
 
+      #progress-wrap {
+        width: min(220px, 65vw);
+        height: 4px;
+        border-radius: 999px;
+        background: #232329;
+        overflow: hidden;
+      }
+
+      #progress-bar {
+        height: 100%;
+        width: 0%;
+        background: linear-gradient(90deg, #6965db, #b8b5ff);
+        border-radius: 999px;
+        transition: width 0.12s ease-out;
+      }
+
       #error {
         display: none;
         max-width: 560px;
@@ -95,6 +119,7 @@
     <div id="loading">
       <div class="spinner"></div>
       <div id="loading-label">Loading gpui-canvas…</div>
+      <div id="progress-wrap"><div id="progress-bar"></div></div>
       <div id="error"></div>
     </div>
 
@@ -292,11 +317,60 @@
 
       const loading = document.getElementById("loading");
       const label = document.getElementById("loading-label");
+      const barWrap = document.getElementById("progress-wrap");
+      const bar = document.getElementById("progress-bar");
       const errBox = document.getElementById("error");
+
+      async function fetchWasmWithProgress(url) {
+        const res = await fetch(url);
+        if (!res.ok) {
+          throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
+        }
+        const encoded = res.headers.get("content-encoding");
+        const total = encoded ? 0 : Number(res.headers.get("content-length")) || 0;
+        if (!res.body) {
+          label.textContent = "Starting gpui-canvas…";
+          bar.style.width = "100%";
+          return res;
+        }
+        const reader = res.body.getReader();
+        let loaded = 0;
+        const stream = new ReadableStream({
+          async start(controller) {
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) {
+                  label.textContent = "Starting gpui-canvas…";
+                  bar.style.width = "100%";
+                  controller.close();
+                  break;
+                }
+                loaded += value.byteLength;
+                if (total > 0) {
+                  const pct = Math.min(100, Math.round((loaded / total) * 100));
+                  bar.style.width = `${pct}%`;
+                  label.textContent = `Loading gpui-canvas… ${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`;
+                } else {
+                  bar.style.width = "70%";
+                  label.textContent = `Loading gpui-canvas… ${(loaded / 1048576).toFixed(1)} MB`;
+                }
+                controller.enqueue(value);
+              }
+            } catch (err) {
+              controller.error(err);
+            }
+          },
+        });
+        return new Response(stream, {
+          headers: { "Content-Type": "application/wasm" },
+        });
+      }
 
       try {
         attachMultiTouchPinch();
-        await init();
+        const wasmResponse = await fetchWasmWithProgress("./pkg/gpui_canvas_bg.wasm");
+        await init({ module_or_path: wasmResponse });
         loading.classList.add("hidden");
         setTimeout(() => loading.remove(), 250);
       } catch (err) {
@@ -304,6 +378,7 @@
         label.textContent = "Failed to start gpui-canvas";
         const spinner = loading.querySelector(".spinner");
         if (spinner) spinner.remove();
+        if (barWrap) barWrap.remove();
         errBox.style.display = "block";
         errBox.textContent = String(err && err.stack ? err.stack : err);
       }
